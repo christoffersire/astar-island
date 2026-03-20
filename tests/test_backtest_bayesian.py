@@ -13,7 +13,7 @@ import pytest
 # Ensure project root is on the path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-CACHE_PATH = os.path.join(os.path.dirname(__file__), "..", "ground_truth_cache.json")
+CACHE_PATH = os.path.join(os.path.dirname(__file__), "..", "data", "ground_truth_cache.json")
 
 pytestmark = pytest.mark.skipif(
     not os.path.exists(CACHE_PATH),
