@@ -4,3 +4,6 @@ __pycache__/
 ground_truth_cache.json
 params.json
 analysis_*.json
+predictions/
+model.json*
+model.pkl

@@ -91,6 +91,12 @@ def safe_simulate(round_id, seed_index, vx, vy, vw=15, vh=15, max_retries=3):
 
 
 def submit_prediction(round_id, seed_index, prediction):
+    # Save prediction locally before submitting
+    save_dir = os.path.join("predictions", round_id)
+    os.makedirs(save_dir, exist_ok=True)
+    np.save(os.path.join(save_dir, f"seed_{seed_index}.npy"), prediction)
+    print(f"    Saved prediction to {save_dir}/seed_{seed_index}.npy")
+
     for attempt in range(5):
         resp = session.post(f"{BASE}/astar-island/submit", json={
             "round_id":   round_id,

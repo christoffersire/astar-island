@@ -63,6 +63,9 @@ DEFAULT_PARAMS = {
     "collapse_to_plains_prob": 0.30,   # settlement → plains on collapse
     "collapse_to_forest_prob": 0.15,   # settlement → forest on collapse
     "expansion_range":         2,      # how far settlements can expand
+    "base_population":         10.0,   # reference pop for food scaling
+    "global_stress_prob":      0.0,    # yearly probability of global stress event
+    "global_stress_severity":  0.5,    # fraction of food/pop lost in stress event
 }
 
 # ── Settlement ────────────────────────────────────────────────────────────────
@@ -258,12 +261,16 @@ def _phase_trade(grid, settlements, params, rng, W, H):
 
 
 def _phase_winter(grid, settlements, params, rng, W, H):
-    """Food loss from winter; starvation collapses settlements."""
+    """Food loss from winter; starvation collapses settlements.
+    Food consumption scales with population — larger settlements eat more."""
     for s in list(settlements):
         if not s.alive:
             continue
         severity = max(0.0, 1.0 + rng.normal(0, params["winter_severity_std"]))
-        s.food -= params["winter_food_loss_base"] * severity
+        # Population-scaled food consumption: bigger settlements need more food
+        pop_factor = max(1.0, s.population / params.get("base_population", 10.0))
+        food_consumed = params["winter_food_loss_base"] * severity * pop_factor
+        s.food -= food_consumed
 
         if s.food < params["collapse_threshold"]:
             _collapse(s, settlements, grid, params, rng)
@@ -394,11 +401,24 @@ def run_simulation(initial_grid, params, rng_seed):
 
     settlements = extract_settlements(grid, params)
 
-    for _ in range(50):
+    global_stress = params.get("global_stress_prob", 0.0)
+
+    for year in range(50):
         _phase_growth    (grid, settlements, params, rng, W, H)
         _phase_conflict  (grid, settlements, params, rng, W, H)
         _phase_trade     (grid, settlements, params, rng, W, H)
         _phase_winter    (grid, settlements, params, rng, W, H)
+
+        # Global stress events (disease, famine) — hits ALL settlements
+        if global_stress > 0 and rng.random() < global_stress:
+            stress_severity = params.get("global_stress_severity", 0.5)
+            for s in settlements:
+                if s.alive:
+                    s.food *= (1.0 - stress_severity)
+                    s.population *= (1.0 - stress_severity * 0.5)
+                    if s.food < params["collapse_threshold"]:
+                        _collapse(s, settlements, grid, params, rng)
+
         _phase_environment(grid, settlements, params, rng, W, H)
         settlements = [s for s in settlements if s.alive]
 
