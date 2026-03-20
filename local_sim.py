@@ -60,8 +60,8 @@ DEFAULT_PARAMS = {
     "rebuild_food_threshold":  3.0,
     "port_restore_prob":       0.05,   # coastal ruin → new port
     "ruin_decay_prob":         0.08,   # ruin reverts to plains per year
-    "collapse_to_plains_prob": 0.62,   # settlement → plains on collapse (calibrated from replay)
-    "collapse_to_forest_prob": 0.36,   # settlement → forest on collapse (calibrated from replay)
+    "collapse_to_plains_prob": 0.65,   # settlement → plains on collapse (calibrated from replay, n=1462)
+    "collapse_to_forest_prob": 0.30,   # settlement → forest on collapse (calibrated from replay, n=1462)
     "expansion_range":         2,      # how far settlements can expand
 }
 
@@ -358,8 +358,8 @@ def _collapse(s, settlements, grid, params=None, rng=None):
     # Determine what the cell becomes
     W = len(grid[0])
     H = len(grid)
-    collapse_to_plains_prob = params.get("collapse_to_plains_prob", 0.62)
-    collapse_to_forest_prob = params.get("collapse_to_forest_prob", 0.36)
+    collapse_to_plains_prob = params.get("collapse_to_plains_prob", 0.65)
+    collapse_to_forest_prob = params.get("collapse_to_forest_prob", 0.30)
 
     roll = rng.random() if rng is not None else 0.5
 
