@@ -1,9 +1,6 @@
 __pycache__/
 *.pyc
 .env
-ground_truth_cache.json
-params.json
 analysis_*.json
-predictions/
 model.json*
-model.pkl
+model.pkl*

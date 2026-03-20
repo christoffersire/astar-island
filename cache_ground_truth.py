@@ -82,7 +82,7 @@ def main():
         cache["rounds"].append(round_entry)
 
     # 4. Save to file
-    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ground_truth_cache.json")
+    out_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "ground_truth_cache.json")
     with open(out_path, "w") as f:
         json.dump(cache, f)
 

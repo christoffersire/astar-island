@@ -92,7 +92,7 @@ def safe_simulate(round_id, seed_index, vx, vy, vw=15, vh=15, max_retries=3):
 
 def submit_prediction(round_id, seed_index, prediction):
     # Save prediction locally before submitting
-    save_dir = os.path.join("predictions", round_id)
+    save_dir = os.path.join("data", "runs", round_id)
     os.makedirs(save_dir, exist_ok=True)
     np.save(os.path.join(save_dir, f"seed_{seed_index}.npy"), prediction)
     print(f"    Saved prediction to {save_dir}/seed_{seed_index}.npy")
@@ -311,7 +311,7 @@ def solve_with_api_coverage(round_id, initial_states, queries_per_seed=10):
 
 def load_optimized_params():
     """Load best params from offline optimization."""
-    for path in ("optimized_params_v2.json", "optimized_params.json", "params.json"):
+    for path in ("data/optimized_params_v2.json", "data/optimized_params.json", "data/params.json"):
         if os.path.exists(path):
             with open(path) as f:
                 data = json.load(f)
