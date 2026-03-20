@@ -144,6 +144,8 @@ def main():
                         help="Number of seeds per round (default: 5)")
     parser.add_argument("--delay", type=float, default=0.5,
                         help="Delay between API calls in seconds (default: 0.5)")
+    parser.add_argument("--upload", action="store_true",
+                        help="Upload replays to GCS after fetching")
     args = parser.parse_args()
 
     if not TOKEN:
@@ -234,6 +236,19 @@ def main():
 
             print(f"  {round_id[:8]} seed {seed_idx}: "
                   f"{len(replays)} replays → distribution.npy")
+
+    if args.upload:
+        print(f"\nUploading to GCS bucket: {os.environ.get('GCS_BUCKET', 'astar-island-data')}...")
+        try:
+            from gcs_data import upload_replays as gcs_upload
+            for rnd in completed:
+                round_id = rnd["id"]
+                print(f"  Uploading {round_id[:8]}...")
+                gcs_upload(round_id)
+        except ImportError:
+            print("WARNING: gcs_data module not found. Install google-cloud-storage.", file=sys.stderr)
+        except Exception as e:
+            print(f"WARNING: GCS upload failed: {e}", file=sys.stderr)
 
     print("\nDone!")
 
