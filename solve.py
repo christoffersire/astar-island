@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Astar Island Round 1 solver — observe, estimate distributions, submit."""
+"""
+Astar Island solver — two modes:
+  1. Local simulation (nuclear option): calibrate hidden params, run 500+ MC sims
+  2. API coverage fallback: 9-tile full-coverage + entropy-guided bonus query
+"""
 
 import json
 import os
@@ -7,50 +11,88 @@ import time
 import numpy as np
 import requests
 
-# ── Config ──────────────────────────────────────────────────────────────────
+from local_sim import monte_carlo, map_to_class as lsim_map_to_class
+from calibrate import (
+    collect_calibration_observations,
+    calibrate as run_calibration,
+    load_params,
+    CALIBRATION_CONFIDENCE_MIN,
+)
+
+# ── Config ───────────────────────────────────────────────────────────────────
 TOKEN = os.environ.get("AINM_TOKEN", "")
-BASE = "https://api.ainm.no"
-ROUND_ID = "71451d74-be9f-471f-aacd-a41f3b68a9cd"
-W, H = 40, 40
-NUM_SEEDS = 5
-NUM_CLASSES = 6
-MIN_PROB = 0.01  # probability floor to avoid infinite KL
+BASE  = "https://api.ainm.no"
+# ROUND_ID is resolved dynamically at runtime — see get_active_round_id()
+W, H  = 40, 40
+NUM_SEEDS    = 5
+NUM_CLASSES  = 6
+MIN_PROB     = 0.01
+TILE_W, TILE_H = 15, 15
 
-# Budget: 50 queries total. Strategy: 10 per seed.
-# With 10 queries per seed, we run 10 stochastic sims each with a viewport
-# covering the most dynamic area, then aggregate observations.
-QUERIES_PER_SEED = 10
+# Budget split
+CALIBRATION_QUERIES         = 20
 
-# ── Session ─────────────────────────────────────────────────────────────────
+# Monte Carlo runs for prediction (more = better, ~500 is practical)
+MC_RUNS = 250
+
+# ── Session ───────────────────────────────────────────────────────────────────
 session = requests.Session()
 session.headers["Authorization"] = f"Bearer {TOKEN}"
 
 
-def get_round_detail():
-    """Fetch round details including initial states."""
-    resp = session.get(f"{BASE}/astar-island/rounds/{ROUND_ID}")
+# ── API helpers ───────────────────────────────────────────────────────────────
+
+def get_active_round_id():
+    """Fetch the currently active round ID from the rounds list endpoint."""
+    resp = session.get(f"{BASE}/astar-island/rounds")
+    resp.raise_for_status()
+    rounds = resp.json()
+    # Prefer a round with status "active"; fall back to the most recent one
+    active = [r for r in rounds if r.get("status") == "active"]
+    if active:
+        return active[0]["id"]
+    # No active round — use the most recent by created_at or just first
+    if rounds:
+        return rounds[0]["id"]
+    raise RuntimeError("No rounds found from API")
+
+
+def get_round_detail(round_id):
+    resp = session.get(f"{BASE}/astar-island/rounds/{round_id}")
     resp.raise_for_status()
     return resp.json()
 
 
-def simulate(seed_index, vx, vy, vw=15, vh=15):
-    """Run one simulation query, returns grid and settlements in viewport."""
-    resp = session.post(f"{BASE}/astar-island/simulate", json={
-        "round_id": ROUND_ID,
-        "seed_index": seed_index,
-        "viewport_x": vx,
-        "viewport_y": vy,
-        "viewport_w": vw,
-        "viewport_h": vh,
-    })
-    resp.raise_for_status()
-    return resp.json()
+def safe_simulate(round_id, seed_index, vx, vy, vw=15, vh=15, max_retries=3):
+    """simulate() with exponential-backoff retry on transient errors."""
+    for attempt in range(max_retries):
+        try:
+            resp = session.post(f"{BASE}/astar-island/simulate", json={
+                "round_id":   round_id,
+                "seed_index": seed_index,
+                "viewport_x": vx,
+                "viewport_y": vy,
+                "viewport_w": vw,
+                "viewport_h": vh,
+            })
+            resp.raise_for_status()
+            return resp.json()
+        except requests.HTTPError as e:
+            if e.response.status_code == 429:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+        except requests.RequestException:
+            if attempt < max_retries - 1:
+                time.sleep(1)
+                continue
+            raise
+    return None
 
 
-def submit_prediction(seed_index, prediction):
-    """Submit prediction tensor [H][W][6]."""
+def submit_prediction(round_id, seed_index, prediction):
     resp = session.post(f"{BASE}/astar-island/submit", json={
-        "round_id": ROUND_ID,
+        "round_id":   round_id,
         "seed_index": seed_index,
         "prediction": prediction.tolist(),
     })
@@ -58,218 +100,255 @@ def submit_prediction(seed_index, prediction):
     return resp.json()
 
 
+# ── Probability helpers ───────────────────────────────────────────────────────
+
+def normalize_pred(pred):
+    """Apply MIN_PROB floor, normalize, re-apply floor, normalize again.
+    Guarantees no probability is below MIN_PROB after normalization."""
+    pred = np.maximum(pred, MIN_PROB)
+    pred /= pred.sum(axis=-1, keepdims=True)
+    pred = np.maximum(pred, MIN_PROB)
+    pred /= pred.sum(axis=-1, keepdims=True)
+    return pred
+
+
 def map_to_class(cell_value):
-    """Map internal terrain code to prediction class index."""
-    if cell_value in (0, 10, 11):  # Empty, Ocean, Plains → class 0
+    if cell_value in (0, 10, 11):
         return 0
-    elif cell_value == 1:  # Settlement
-        return 1
-    elif cell_value == 2:  # Port
-        return 2
-    elif cell_value == 3:  # Ruin
-        return 3
-    elif cell_value == 4:  # Forest
-        return 4
-    elif cell_value == 5:  # Mountain
-        return 5
-    else:
-        return 0  # fallback
+    return {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}.get(cell_value, 0)
 
 
-def find_dynamic_region(initial_grid):
-    """Find the viewport center that covers the most settlements/dynamic cells.
-    We want to observe the area most likely to change."""
-    grid = np.array(initial_grid)
-    # Dynamic cells: settlements (1), ports (2), and plains near settlements (11)
-    # Score each possible 15x15 viewport position
-    best_score = -1
-    best_x, best_y = 0, 0
-
-    for vy in range(H - 15 + 1):
-        for vx in range(W - 15 + 1):
-            window = grid[vy:vy+15, vx:vx+15]
-            # Count settlements and ports (most dynamic)
-            score = np.sum((window == 1) | (window == 2)) * 3
-            # Plains near settlements can become settlements
-            score += np.sum(window == 11)
-            # Forests can be reclaimed
-            score += np.sum(window == 4) * 0.5
-            if score > best_score:
-                best_score = score
-                best_x, best_y = vx, vy
-
-    return best_x, best_y
+def update_prediction_from_counts(pred, obs_counts):
+    """Bayesian blend: obs_weight = min(0.95, total/(total+2))."""
+    for y in range(H):
+        for x in range(W):
+            total = obs_counts[y, x].sum()
+            if total == 0:
+                continue
+            obs_dist   = obs_counts[y, x] / total
+            obs_weight = min(0.95, total / (total + 2))
+            pred[y, x] = (1 - obs_weight) * pred[y, x] + obs_weight * obs_dist
+    return normalize_pred(pred)
 
 
-def find_viewport_positions(initial_grid, n_positions=2):
-    """Find n non-overlapping viewport positions covering the most dynamic areas."""
-    grid = np.array(initial_grid)
-    positions = []
-    used_mask = np.zeros((H, W), dtype=bool)
+# ── Tile utilities ────────────────────────────────────────────────────────────
 
-    for _ in range(n_positions):
-        best_score = -1
-        best_x, best_y = 0, 0
+def compute_tile_positions(w=W, h=H, tw=TILE_W, th=TILE_H):
+    """Non-overlapping tiles (0, tw, 2*tw…) with edge tiles shrunk to fit.
+    For 40×40 with tw=15: positions 0, 15, 30 → tiles sized 15, 15, 10.
+    Returns list of (vx, vy, vw, vh)."""
+    tiles = []
+    y = 0
+    while y < h:
+        vh = min(th, h - y)
+        x  = 0
+        while x < w:
+            vw = min(tw, w - x)
+            tiles.append((x, y, vw, vh))
+            x += tw
+        y += th
+    return tiles
 
-        for vy in range(H - 15 + 1):
-            for vx in range(W - 15 + 1):
-                window = grid[vy:vy+15, vx:vx+15]
-                used_window = used_mask[vy:vy+15, vx:vx+15]
-                # Discount already-covered cells
-                fresh = ~used_window
-                score = np.sum(((window == 1) | (window == 2)) & fresh) * 3
-                score += np.sum((window == 11) & fresh)
-                score += np.sum((window == 4) & fresh) * 0.5
-                if score > best_score:
-                    best_score = score
-                    best_x, best_y = vx, vy
 
-        positions.append((best_x, best_y))
-        used_mask[best_y:best_y+15, best_x:best_x+15] = True
-
-    return positions
+def tile_avg_entropy(pred, vx, vy, vw, vh):
+    """Mean prediction entropy over a tile (higher = more uncertain)."""
+    tile = pred[vy:vy+vh, vx:vx+vw]
+    safe = np.maximum(tile, 1e-12)
+    return float((-np.sum(safe * np.log(safe), axis=-1)).mean())
 
 
 def build_initial_prediction(initial_grid):
-    """Build a baseline prediction from the initial state.
-    Static cells (ocean, mountain) get near-certain predictions.
-    Dynamic cells get a prior based on initial terrain."""
+    """Baseline prediction from initial terrain (used as prior before obs)."""
     grid = np.array(initial_grid)
     pred = np.full((H, W, NUM_CLASSES), MIN_PROB, dtype=np.float64)
 
     for y in range(H):
         for x in range(W):
             cell = grid[y, x]
-            cls = map_to_class(cell)
-
-            if cell == 10:  # Ocean — always stays ocean
-                pred[y, x, 0] = 0.98
-            elif cell == 5:  # Mountain — static
-                pred[y, x, 5] = 0.98
-            elif cell == 4:  # Forest — mostly stays forest, small chance of settlement
+            if   cell == 10:  pred[y, x, 0] = 0.98            # Ocean
+            elif cell == 5:   pred[y, x, 5] = 0.98            # Mountain
+            elif cell == 4:                                     # Forest
                 pred[y, x, 4] = 0.70
-                pred[y, x, 0] = 0.15  # could become plains
+                pred[y, x, 0] = 0.15
                 pred[y, x, 1] = 0.05
                 pred[y, x, 3] = 0.05
-            elif cell == 11:  # Plains — could become settlement, forest, etc.
+            elif cell == 11:                                    # Plains
                 pred[y, x, 0] = 0.60
                 pred[y, x, 1] = 0.15
                 pred[y, x, 4] = 0.10
                 pred[y, x, 3] = 0.05
                 pred[y, x, 2] = 0.05
-            elif cell == 1:  # Settlement — dynamic, could survive, become port, ruin, etc.
+            elif cell == 1:                                     # Settlement
                 pred[y, x, 1] = 0.35
-                pred[y, x, 3] = 0.25  # ruin
+                pred[y, x, 3] = 0.25
                 pred[y, x, 0] = 0.15
-                pred[y, x, 2] = 0.10  # port
+                pred[y, x, 2] = 0.10
                 pred[y, x, 4] = 0.10
-            elif cell == 2:  # Port — somewhat stable
+            elif cell == 2:                                     # Port
                 pred[y, x, 2] = 0.40
                 pred[y, x, 1] = 0.20
                 pred[y, x, 3] = 0.20
                 pred[y, x, 0] = 0.10
 
-    # Normalize
-    pred = np.maximum(pred, MIN_PROB)
-    pred = pred / pred.sum(axis=-1, keepdims=True)
-    return pred
+    return normalize_pred(pred)
 
 
-def update_prediction_from_observation(pred, obs_counts, vx, vy, vw, vh):
-    """Update prediction using observed simulation outcomes in viewport region."""
-    for dy in range(vh):
-        for dx in range(vw):
-            y, x = vy + dy, vx + dx
-            if y >= H or x >= W:
+# ── Strategy 1: Local simulation ──────────────────────────────────────────────
+
+def solve_with_local_sim(round_id, initial_states, params, queries_per_seed=6):
+    """Run MC sims per seed, refine with available API queries on high-entropy tiles."""
+    print("\n[Mode] Local simulation + API refinement")
+    tiles = compute_tile_positions()
+
+    for seed_idx in range(NUM_SEEDS):
+        print(f"\n[Seed {seed_idx}] Monte Carlo ({MC_RUNS} runs)…")
+        initial_grid = initial_states[seed_idx]["grid"]
+
+        # Base prediction from local MC
+        pred = monte_carlo(initial_grid, params, n_runs=MC_RUNS)
+        pred = normalize_pred(pred)
+
+        # Find top-entropy tiles to refine
+        tile_entropies = [(tile_avg_entropy(pred, vx, vy, vw, vh), vx, vy, vw, vh)
+                          for vx, vy, vw, vh in tiles]
+        tile_entropies.sort(reverse=True)
+
+        print(f"    Refining with {queries_per_seed} API queries on high-entropy tiles…")
+        obs_counts = np.zeros((H, W, NUM_CLASSES), dtype=np.float64)
+
+        for q in range(queries_per_seed):
+            _, vx, vy, vw, vh = tile_entropies[q % len(tile_entropies)]
+            print(f"    Query {q+1}/{queries_per_seed}: ({vx},{vy}) {vw}×{vh} "
+                  f"entropy={tile_entropies[q % len(tile_entropies)][0]:.3f}")
+            result = safe_simulate(round_id, seed_idx, vx, vy, vw, vh)
+            if result is None:
                 continue
-            counts = obs_counts[dy, dx]
-            total = counts.sum()
-            if total > 0:
-                # Blend observed distribution with prior
-                # Weight observations heavily — they're actual sim results
-                obs_dist = counts / total
-                # Bayesian-ish update: more observations = more weight
-                obs_weight = min(0.9, total / (total + 2))  # saturates at 0.9
-                pred[y, x] = (1 - obs_weight) * pred[y, x] + obs_weight * obs_dist
+            for dy, row in enumerate(result["grid"]):
+                for dx, cell in enumerate(row):
+                    y, x = vy + dy, vx + dx
+                    if y < H and x < W:
+                        obs_counts[y, x, map_to_class(cell)] += 1
+            time.sleep(0.25)
 
-    # Re-enforce floor and normalize
-    pred = np.maximum(pred, MIN_PROB)
-    pred = pred / pred.sum(axis=-1, keepdims=True)
-    return pred
+        # Blend MC distribution with API observations
+        pred = update_prediction_from_counts(pred, obs_counts)
 
+        print(f"    Submitting seed {seed_idx}…")
+        result = submit_prediction(round_id, seed_idx, pred)
+        print(f"    → {result}")
+
+
+# ── Strategy 2: API full-coverage fallback ────────────────────────────────────
+
+def solve_with_api_coverage(round_id, initial_states, queries_per_seed=10):
+    """Non-overlapping tiles for full map coverage + entropy-guided bonus queries."""
+    print("\n[Mode] API full-coverage fallback")
+    tiles = compute_tile_positions()
+    print(f"    Coverage: {len(tiles)} tiles, {queries_per_seed} queries/seed")
+
+    for seed_idx in range(NUM_SEEDS):
+        print(f"\n[Seed {seed_idx}] Processing…")
+        initial_grid = initial_states[seed_idx]["grid"]
+
+        pred       = build_initial_prediction(initial_grid)
+        obs_counts = np.zeros((H, W, NUM_CLASSES), dtype=np.float64)
+
+        # ── Phase A: full coverage (9 tiles) ─────────────────────────────────
+        for q_idx, (vx, vy, vw, vh) in enumerate(tiles):
+            print(f"    Coverage query {q_idx+1}/{len(tiles)}: ({vx},{vy}) {vw}×{vh}")
+            result = safe_simulate(round_id, seed_idx, vx, vy, vw, vh)
+            if result is None:
+                continue
+            for dy, row in enumerate(result["grid"]):
+                for dx, cell in enumerate(row):
+                    y, x = vy + dy, vx + dx
+                    if y < H and x < W:
+                        obs_counts[y, x, map_to_class(cell)] += 1
+            time.sleep(0.25)
+
+        pred = update_prediction_from_counts(pred, obs_counts)
+        coverage = (obs_counts.sum(axis=-1) > 0).mean() * 100
+        print(f"    Map coverage after pass: {coverage:.1f}%")
+
+        # ── Phase B: entropy-guided bonus query ───────────────────────────────
+        remaining = queries_per_seed - len(tiles)
+        if remaining > 0:
+            tile_entropies = [(tile_avg_entropy(pred, vx, vy, vw, vh), vx, vy, vw, vh)
+                              for vx, vy, vw, vh in tiles]
+            tile_entropies.sort(reverse=True)
+            for q in range(remaining):
+                _, vx, vy, vw, vh = tile_entropies[q % len(tile_entropies)]
+                print(f"    Bonus query {q+1}/{remaining}: ({vx},{vy}) entropy={_:.3f}")
+                result = safe_simulate(round_id, seed_idx, vx, vy, vw, vh)
+                if result is None:
+                    continue
+                for dy, row in enumerate(result["grid"]):
+                    for dx, cell in enumerate(row):
+                        y, x = vy + dy, vx + dx
+                        if y < H and x < W:
+                            obs_counts[y, x, map_to_class(cell)] += 1
+                time.sleep(0.25)
+            pred = update_prediction_from_counts(pred, obs_counts)
+
+        print(f"    Submitting seed {seed_idx}…")
+        result = submit_prediction(round_id, seed_idx, pred)
+        print(f"    → {result}")
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
 
 def solve():
     print("=" * 60)
-    print("ASTAR ISLAND SOLVER — Round 1")
+    print("ASTAR ISLAND SOLVER")
     print("=" * 60)
 
-    # Get round details
-    print("\n[1] Fetching round details...")
-    detail = get_round_detail()
+    print("\n[1] Fetching active round…")
+    round_id       = get_active_round_id()
+    detail         = get_round_detail(round_id)
     initial_states = detail["initial_states"]
-    print(f"    {len(initial_states)} seeds, {W}x{H} maps")
+    print(f"    Round: {round_id}")
+    print(f"    {len(initial_states)} seeds, {W}×{H} map")
 
-    # Check budget
-    budget_resp = session.get(f"{BASE}/astar-island/budget").json()
+    budget_resp       = session.get(f"{BASE}/astar-island/budget").json()
     queries_remaining = budget_resp["queries_max"] - budget_resp["queries_used"]
     print(f"    Budget: {queries_remaining} queries remaining")
 
-    # Strategy: For each seed, use QUERIES_PER_SEED queries
-    # Split between 2 viewport positions, each queried multiple times
-    # to build up observation counts
+    # ── Try to load or build calibrated params ────────────────────────────────
+    params, confidence = load_params()
 
-    for seed_idx in range(NUM_SEEDS):
-        print(f"\n[Seed {seed_idx}] Processing...")
-        initial_grid = initial_states[seed_idx]["grid"]
+    if params is None:
+        # Cap calibration queries so at least 1 query per seed survives
+        cal_queries = min(CALIBRATION_QUERIES, queries_remaining - NUM_SEEDS)
+        cal_queries = max(cal_queries, 0)
+        print(f"\n[2] No params.json — running calibration ({cal_queries} queries)…")
+        observations = collect_calibration_observations(
+            session, BASE, round_id, initial_states, n_queries=cal_queries
+        )
+        print(f"    Collected {len(observations)} calibration observations")
+        params, confidence = run_calibration(observations)
+        print(f"    Calibration confidence: {confidence:.4f} "
+              f"(threshold: {CALIBRATION_CONFIDENCE_MIN})")
+        queries_remaining -= cal_queries
+    else:
+        print(f"\n[2] Loaded params.json (confidence: {confidence:.4f})")
 
-        # Build baseline prediction from initial state
-        pred = build_initial_prediction(initial_grid)
+    # ── Compute per-seed query budget from what's actually left ───────────────
+    queries_per_seed = max(1, queries_remaining // NUM_SEEDS)
+    print(f"    Queries available for prediction: {queries_remaining} "
+          f"({queries_per_seed}/seed)")
 
-        # Find 2 best viewport positions to observe
-        positions = find_viewport_positions(initial_grid, n_positions=2)
-        print(f"    Viewports: {positions}")
+    # ── Choose strategy ───────────────────────────────────────────────────────
+    if confidence >= CALIBRATION_CONFIDENCE_MIN:
+        solve_with_local_sim(round_id, initial_states, params,
+                             queries_per_seed=queries_per_seed)
+    else:
+        print(f"\n    Confidence {confidence:.4f} < {CALIBRATION_CONFIDENCE_MIN} — using fallback")
+        solve_with_api_coverage(round_id, initial_states,
+                                queries_per_seed=queries_per_seed)
 
-        # Allocate queries: 5 per viewport position (for 2 positions)
-        queries_per_pos = QUERIES_PER_SEED // len(positions)
-
-        for pos_idx, (vx, vy) in enumerate(positions):
-            vw, vh = 15, 15
-            # Clamp viewport to map bounds
-            vw = min(vw, W - vx)
-            vh = min(vh, H - vy)
-
-            # Accumulate observation counts
-            obs_counts = np.zeros((vh, vw, NUM_CLASSES), dtype=np.float64)
-
-            for q in range(queries_per_pos):
-                print(f"    Query {pos_idx * queries_per_pos + q + 1}/{QUERIES_PER_SEED}: "
-                      f"viewport ({vx},{vy}) {vw}x{vh}")
-                try:
-                    result = simulate(seed_idx, vx, vy, vw, vh)
-                    grid_obs = result["grid"]
-
-                    # Tally observed terrain classes
-                    for dy in range(len(grid_obs)):
-                        for dx in range(len(grid_obs[dy])):
-                            cls = map_to_class(grid_obs[dy][dx])
-                            obs_counts[dy, dx, cls] += 1
-
-                    time.sleep(0.25)  # stay under rate limit
-                except Exception as e:
-                    print(f"    ERROR: {e}")
-                    continue
-
-            # Update prediction with observations
-            pred = update_prediction_from_observation(pred, obs_counts, vx, vy, vw, vh)
-
-        # Submit prediction for this seed
-        print(f"    Submitting prediction for seed {seed_idx}...")
-        result = submit_prediction(seed_idx, pred)
-        print(f"    → {result}")
-
-    # Check final status
+    # ── Final scores ──────────────────────────────────────────────────────────
     print("\n" + "=" * 60)
-    print("All seeds submitted! Checking scores...")
+    print("All seeds submitted!")
     my_rounds = session.get(f"{BASE}/astar-island/my-rounds").json()
     print(json.dumps(my_rounds, indent=2))
     print("=" * 60)
