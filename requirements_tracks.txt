@@ -5,3 +5,4 @@ catboost>=1.2
 shap>=0.42
 lightgbm>=4.0
 requests
+google-cloud-storage>=2.14
