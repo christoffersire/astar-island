@@ -47,6 +47,7 @@ from regime_predictor import (
     detect_regime_from_observations,
     select_regime_detection_viewports,
 )
+from regime_adjust import adjust_prior_to_regime
 
 # ── Config ───────────────────────────────────────────────────────────────────
 
@@ -329,6 +330,13 @@ def solve():
         prior_pred = None
         if feature_lookup is not None:
             prior_pred = predict_feature_lookup(grid, feature_lookup, terrain_baseline)
+
+            # Adjust prior based on detected regime
+            if regime in ("collapse", "survival") and confidence > 0.3:
+                prior_pred = adjust_prior_to_regime(prior_pred, grid, stats)
+                print(f"    [Seed {seed_idx}] Prior adjusted for {regime} regime "
+                      f"(confidence={confidence:.2f})")
+
         predictor = BayesianGridPredictor(
             grid,
             prior_predictions=prior_pred,

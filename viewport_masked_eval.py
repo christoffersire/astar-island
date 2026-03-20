@@ -21,6 +21,11 @@ from feature_predictor import (
 )
 from bayesian_predictor import BayesianGridPredictor, TERRAIN_TO_CLASS
 from viewport_planner import compute_importance_map, greedy_viewport_placement
+from regime_predictor import (
+    detect_regime_from_observations,
+    select_regime_detection_viewports,
+)
+from regime_adjust import adjust_prior_to_regime
 
 
 # Map class index back to terrain code for observation sampling
@@ -127,24 +132,49 @@ def simulate_competition(initial_grid, ground_truth, n_queries=50,
     rng = np.random.default_rng(rng_seed)
     gt = np.array(ground_truth)
     grid_arr = np.array(initial_grid)
+    n_detection = 5  # queries reserved for regime detection
 
-    # Initialize Bayesian predictor with optional prior
+    # Build initial prior
     prior_predictions = None
     if prior_func is not None:
         prior_predictions = prior_func(initial_grid)
+
+    # Phase 1: Regime detection (first n_detection queries)
+    detection_viewports = select_regime_detection_viewports(
+        initial_grid, n_viewports=n_detection,
+    )
+    detection_obs = []
+    observations = []
+
+    for i, (vx, vy, vw, vh) in enumerate(detection_viewports[:n_detection]):
+        if i >= n_queries:
+            break
+        vw = min(vw, W - vx)
+        vh = min(vh, H - vy)
+        obs_grid = sample_viewport_observation(gt, initial_grid, vx, vy, vw, vh, rng)
+        detection_obs.append({"vx": vx, "vy": vy, "vw": vw, "vh": vh, "grid": obs_grid})
+        observations.append({"query": i, "vx": vx, "vy": vy, "w": vw, "h": vh})
+
+    # Detect regime and adjust prior
+    regime, confidence, stats = detect_regime_from_observations(detection_obs, initial_grid)
+    if prior_predictions is not None and regime in ("collapse", "survival") and confidence > 0.3:
+        prior_predictions = adjust_prior_to_regime(prior_predictions, initial_grid, stats)
+
+    # Initialize predictor with (possibly adjusted) prior
     predictor = BayesianGridPredictor(
         initial_grid,
         prior_predictions=prior_predictions,
         prior_strength=prior_strength,
     )
 
-    observations = []
+    # Feed detection observations into the predictor
+    for obs in detection_obs:
+        predictor.observe(obs["vx"], obs["vy"], obs["vw"], obs["vh"], obs["grid"])
 
-    for q in range(n_queries):
-        # Compute importance map from initial grid for viewport placement
+    # Phase 2: Remaining queries with greedy viewport placement
+    queries_used = len(detection_obs)
+    for q in range(queries_used, n_queries):
         importance = compute_importance_map(grid_arr)
-
-        # Place one viewport greedily
         placements = greedy_viewport_placement(importance, num_viewports=1,
                                                vp_size=viewport_size)
         vp = placements[0]
@@ -152,16 +182,9 @@ def simulate_competition(initial_grid, ground_truth, n_queries=50,
         vw = min(vp['w'], W - vx)
         vh = min(vp['h'], H - vy)
 
-        # Sample observation from ground truth
         obs_grid = sample_viewport_observation(gt, initial_grid, vx, vy, vw, vh, rng)
-
-        # Update predictor with observation
         predictor.observe(vx, vy, vw, vh, obs_grid)
-
-        observations.append({
-            "query": q,
-            "vx": vx, "vy": vy, "w": vw, "h": vh,
-        })
+        observations.append({"query": q, "vx": vx, "vy": vy, "w": vw, "h": vh})
 
     # Get final prediction
     prediction = predictor.predict_all()
