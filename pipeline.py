@@ -55,11 +55,11 @@ from regime_adjust import adjust_prior_to_regime
 TOKEN = os.environ.get("AINM_TOKEN", "")
 BASE = "https://api.ainm.no"
 DETECTION_QUERIES = 5
-POOL_WEIGHT = 0.3
-PRIOR_STRENGTH = 30.0
-COVERAGE_FRACTION = 0.6
-MIN_FLOOR = 0.005
-MAX_FLOOR = 0.03
+POOL_WEIGHT = 0.13
+PRIOR_STRENGTH = 19.2
+COVERAGE_FRACTION = 0.3
+MIN_FLOOR = 0.035
+MAX_FLOOR = 0.05
 CALIBRATED_PRIORS_FILE = "calibrated_priors.json"
 
 # ── Session ──────────────────────────────────────────────────────────────────
