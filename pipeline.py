@@ -46,6 +46,7 @@ from feature_predictor import (
 from regime_predictor import (
     detect_regime_from_observations,
     select_regime_detection_viewports,
+    RegimePredictor,
 )
 from regime_adjust import adjust_prior_to_regime
 
@@ -275,20 +276,18 @@ def solve():
     print(f"    Round: {round_id}")
     print(f"    Seeds: {n_seeds}, Budget: {queries_left} queries")
 
-    # ── Step 2: Build feature-lookup priors from cached ground truth ─────
-    print("\n[2] Building feature-lookup priors...")
+    # ── Step 2: Build per-regime feature-lookup priors ───────────────────
+    print("\n[2] Building per-regime feature-lookup priors...")
     gt_cache_path = os.path.join("data", "ground_truth_cache.json")
-    feature_lookup = None
-    terrain_baseline = None
+    regime_predictor = None
     if os.path.exists(gt_cache_path):
         cache = load_cache(gt_cache_path)
         all_seeds = extract_seeds(cache)
         if all_seeds:
-            feature_lookup = build_feature_lookup(all_seeds)
-            terrain_baseline = build_terrain_baseline(all_seeds)
-            print(f"    Built lookup from {len(all_seeds)} cached seeds "
-                  f"({len(feature_lookup)} feature buckets)")
-    if feature_lookup is None:
+            regime_predictor = RegimePredictor()
+            regime_predictor.train(all_seeds)
+            print(f"    Trained per-regime models from {len(all_seeds)} seeds")
+    if regime_predictor is None:
         print("    No cached ground truth — using domain-knowledge priors only")
 
     # ── Step 3: Regime detection on seed 0 ────────────────────────────────
@@ -326,16 +325,17 @@ def solve():
     predictors = []
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
-        # Use feature-lookup predictions as Dirichlet prior if available
         prior_pred = None
-        if feature_lookup is not None:
-            prior_pred = predict_feature_lookup(grid, feature_lookup, terrain_baseline)
 
-            # Adjust prior based on detected regime
+        if regime_predictor is not None:
+            # Use per-regime model: selects survival/collapse/fallback based on detection
+            prior_pred = regime_predictor.predict(grid, regime=regime, confidence=confidence)
+            print(f"    [Seed {seed_idx}] Using {regime} prior "
+                  f"(confidence={confidence:.2f})")
+
+            # Additionally adjust prior based on observed stats
             if regime in ("collapse", "survival") and confidence > 0.3:
                 prior_pred = adjust_prior_to_regime(prior_pred, grid, stats)
-                print(f"    [Seed {seed_idx}] Prior adjusted for {regime} regime "
-                      f"(confidence={confidence:.2f})")
 
         predictor = BayesianGridPredictor(
             grid,
