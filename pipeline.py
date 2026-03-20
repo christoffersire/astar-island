@@ -27,6 +27,7 @@ from bayesian_predictor import (
     H,
     OCEAN,
     MOUNTAIN,
+    compute_cell_context,
 )
 from viewport_planner import (
     compute_importance_map,
@@ -177,6 +178,58 @@ def save_calibrated_priors(priors):
         serialisable[key_str] = alpha
     with open(CALIBRATED_PRIORS_FILE, "w") as f:
         json.dump(serialisable, f, indent=2)
+
+
+# ── Post-round calibration ────────────────────────────────────────────────────
+
+def calibrate_priors_from_ground_truth(initial_grid, ground_truth, alpha_0=3.0):
+    """Compute calibrated Dirichlet priors from post-round ground truth.
+
+    Groups cells by (terrain, dist_bucket, adj_forests, is_coastal).
+    Returns dict mapping tuple -> alpha array.
+
+    Args:
+        initial_grid: 2-D list or array, shape (H, W), raw terrain codes.
+        ground_truth: np.ndarray of shape (H, W, NUM_CLASSES) — GT distributions.
+        alpha_0: float — total concentration for the Dirichlet prior.
+
+    Returns:
+        dict mapping (terrain, dist_bucket, adj_forests, is_coastal) -> np.array of shape (NUM_CLASSES,).
+    """
+    ground_truth = np.asarray(ground_truth, dtype=np.float64)
+    h = len(initial_grid)
+    w = len(initial_grid[0]) if h > 0 else 0
+
+    # Accumulate GT distributions per bucket
+    bucket_sums = {}
+    bucket_counts = {}
+
+    for y in range(h):
+        for x in range(w):
+            terrain = initial_grid[y][x]
+            ctx = compute_cell_context(initial_grid, x, y)
+
+            dist_bucket = min(ctx["dist_to_nearest_settlement"], 10)
+            adj_forests = ctx["adjacent_forests"]
+            is_coastal = ctx["is_coastal"]
+
+            key = (int(terrain), int(dist_bucket), int(adj_forests), bool(is_coastal))
+
+            if key not in bucket_sums:
+                bucket_sums[key] = np.zeros(NUM_CLASSES, dtype=np.float64)
+                bucket_counts[key] = 0
+
+            bucket_sums[key] += ground_truth[y, x]
+            bucket_counts[key] += 1
+
+    # Convert bucket averages to alpha vectors
+    priors = {}
+    for key in bucket_sums:
+        mean_dist = bucket_sums[key] / bucket_counts[key]
+        alpha = mean_dist * alpha_0 + 0.01
+        priors[key] = alpha
+
+    return priors
 
 
 # ── Main solver ──────────────────────────────────────────────────────────────
@@ -395,4 +448,24 @@ def solve():
 
 
 if __name__ == "__main__":
-    solve()
+    import argparse
+    parser = argparse.ArgumentParser(description="Astar Island Bayesian Pipeline v3")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Print configuration without executing queries")
+    parser.add_argument("--pool-weight", type=float, default=POOL_WEIGHT,
+                        help=f"Cross-seed pooling weight (default: {POOL_WEIGHT})")
+    parser.add_argument("--coverage-fraction", type=float, default=COVERAGE_FRACTION,
+                        help=f"Fraction of budget for coverage phase (default: {COVERAGE_FRACTION})")
+    args = parser.parse_args()
+
+    if args.dry_run:
+        print("DRY RUN — showing configuration only")
+        print(f"  Pool weight: {args.pool_weight}")
+        print(f"  Coverage fraction: {args.coverage_fraction}")
+        print(f"  Floor range: [{MIN_FLOOR}, {MAX_FLOOR}]")
+        print(f"  Detection queries: {DETECTION_QUERIES}")
+        print(f"  Calibrated priors: {CALIBRATED_PRIORS_FILE}")
+    else:
+        POOL_WEIGHT = args.pool_weight
+        COVERAGE_FRACTION = args.coverage_fraction
+        solve()
