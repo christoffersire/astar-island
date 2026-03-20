@@ -1,0 +1,8 @@
+{
+  "prior_strength": 10.0,
+  "pool_weight": 0.0,
+  "coverage_fraction": 0.7,
+  "n_sim_runs": 200,
+  "min_floor": 0.01,
+  "sim_params": {}
+}
