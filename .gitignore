@@ -4,3 +4,10 @@ __pycache__/
 analysis_*.json
 model.json*
 model.pkl*
+
+# IDE
+.idea/
+
+# Data (too large for git)
+data/replays/
+data/runs/
