@@ -91,11 +91,17 @@ def safe_simulate(round_id, seed_index, vx, vy, vw=15, vh=15, max_retries=3):
 
 
 def submit_prediction(round_id, seed_index, prediction):
-    resp = session.post(f"{BASE}/astar-island/submit", json={
-        "round_id":   round_id,
-        "seed_index": seed_index,
-        "prediction": prediction.tolist(),
-    })
+    for attempt in range(5):
+        resp = session.post(f"{BASE}/astar-island/submit", json={
+            "round_id":   round_id,
+            "seed_index": seed_index,
+            "prediction": prediction.tolist(),
+        })
+        if resp.status_code == 429:
+            time.sleep(2 ** attempt)
+            continue
+        resp.raise_for_status()
+        return resp.json()
     resp.raise_for_status()
     return resp.json()
 
@@ -297,6 +303,17 @@ def solve_with_api_coverage(round_id, initial_states, queries_per_seed=10):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+def load_optimized_params():
+    """Load best params from offline optimization."""
+    for path in ("optimized_params_v2.json", "optimized_params.json", "params.json"):
+        if os.path.exists(path):
+            with open(path) as f:
+                data = json.load(f)
+            print(f"    Loaded params from {path} (score: {data.get('score', '?')})")
+            return data["params"]
+    return None
+
+
 def solve():
     print("=" * 60)
     print("ASTAR ISLAND SOLVER")
@@ -313,38 +330,30 @@ def solve():
     queries_remaining = budget_resp["queries_max"] - budget_resp["queries_used"]
     print(f"    Budget: {queries_remaining} queries remaining")
 
-    # ── Try to load or build calibrated params ────────────────────────────────
-    params, confidence = load_params()
+    # ── Load optimized params (from offline optimization against ground truth)
+    print("\n[2] Loading optimized parameters…")
+    params = load_optimized_params()
 
     if params is None:
-        # Cap calibration queries so at least 1 query per seed survives
-        cal_queries = min(CALIBRATION_QUERIES, queries_remaining - NUM_SEEDS)
-        cal_queries = max(cal_queries, 0)
-        print(f"\n[2] No params.json — running calibration ({cal_queries} queries)…")
-        observations = collect_calibration_observations(
-            session, BASE, round_id, initial_states, n_queries=cal_queries
-        )
-        print(f"    Collected {len(observations)} calibration observations")
-        params, confidence = run_calibration(observations)
-        print(f"    Calibration confidence: {confidence:.4f} "
-              f"(threshold: {CALIBRATION_CONFIDENCE_MIN})")
-        queries_remaining -= cal_queries
-    else:
-        print(f"\n[2] Loaded params.json (confidence: {confidence:.4f})")
+        # Fallback: try online calibration
+        params, confidence = load_params()
+        if params is None:
+            cal_queries = min(CALIBRATION_QUERIES, queries_remaining - NUM_SEEDS)
+            cal_queries = max(cal_queries, 0)
+            print(f"    No params found — running calibration ({cal_queries} queries)…")
+            observations = collect_calibration_observations(
+                session, BASE, round_id, initial_states, n_queries=cal_queries
+            )
+            params, confidence = run_calibration(observations)
+            queries_remaining -= cal_queries
 
-    # ── Compute per-seed query budget from what's actually left ───────────────
+    # ── Always use local sim + API refinement strategy ────────────────────────
     queries_per_seed = max(1, queries_remaining // NUM_SEEDS)
-    print(f"    Queries available for prediction: {queries_remaining} "
+    print(f"    Queries for API refinement: {queries_remaining} "
           f"({queries_per_seed}/seed)")
 
-    # ── Choose strategy ───────────────────────────────────────────────────────
-    if confidence >= CALIBRATION_CONFIDENCE_MIN:
-        solve_with_local_sim(round_id, initial_states, params,
-                             queries_per_seed=queries_per_seed)
-    else:
-        print(f"\n    Confidence {confidence:.4f} < {CALIBRATION_CONFIDENCE_MIN} — using fallback")
-        solve_with_api_coverage(round_id, initial_states,
-                                queries_per_seed=queries_per_seed)
+    solve_with_local_sim(round_id, initial_states, params,
+                         queries_per_seed=queries_per_seed)
 
     # ── Final scores ──────────────────────────────────────────────────────────
     print("\n" + "=" * 60)

@@ -3,6 +3,8 @@
 
 from dataclasses import dataclass, field
 from copy import deepcopy
+from multiprocessing import Pool, cpu_count
+from functools import partial
 import numpy as np
 
 # ── Terrain codes ────────────────────────────────────────────────────────────
@@ -21,10 +23,10 @@ BUILDABLE  = frozenset({PLAINS, EMPTY})
 # ── Default hidden parameters ────────────────────────────────────────────────
 DEFAULT_PARAMS = {
     # Food production
-    "food_per_forest":   0.4,   # food/year per adjacent forest tile
-    "food_per_plains":   0.1,   # food/year per adjacent plains/empty tile
-    # Initial settlement state — calibrated
-    "initial_food":      3.0,
+    "food_per_forest":   0.8,   # food/year per adjacent forest tile
+    "food_per_plains":   0.3,   # food/year per adjacent plains/empty tile
+    # Initial settlement state
+    "initial_food":      4.0,
     "initial_wealth":    2.0,
     "initial_population": 10.0,
     "initial_defense":   1.0,
@@ -32,16 +34,16 @@ DEFAULT_PARAMS = {
     # Growth / expansion
     "population_growth_food_threshold": 3.0,
     "population_growth_rate":           0.05,
-    "expansion_food_threshold":         6.0,
-    "expansion_prob":                   0.06,
-    "port_wealth_threshold":            5.0,
-    "longship_wealth_threshold":        8.0,
+    "expansion_food_threshold":         4.0,
+    "expansion_prob":                   0.10,
+    "port_wealth_threshold":            3.0,
+    "longship_wealth_threshold":        6.0,
     "longship_range":                   4,
     # Conflict
-    "raid_prob_base":          0.10,
-    "raid_food_threshold":     2.0,   # food below this → desperate raiding
-    "raid_desperation_bonus":  0.15,
-    "raid_loot_fraction":      0.30,
+    "raid_prob_base":          0.05,
+    "raid_food_threshold":     1.5,   # food below this → desperate raiding
+    "raid_desperation_bonus":  0.08,
+    "raid_loot_fraction":      0.15,
     "collapse_threshold":      0.0,
     "dispersal_fraction":      0.5,
     # Trade
@@ -50,13 +52,17 @@ DEFAULT_PARAMS = {
     "trade_wealth_gain": 0.3,
     "tech_diffusion_rate": 0.05,
     # Winter
-    "winter_food_loss_base": 1.5,
-    "winter_severity_std":   0.3,
+    "winter_food_loss_base": 0.7,
+    "winter_severity_std":   0.2,
     # Environment
-    "reclaim_prob":            0.02,   # forest reclaims adjacent plains/empty
+    "reclaim_prob":            0.06,   # forest reclaims adjacent plains/empty/ruin
     "rebuild_prob":            0.08,   # settlement rebuilds adjacent ruin
-    "rebuild_food_threshold":  5.0,
+    "rebuild_food_threshold":  3.0,
     "port_restore_prob":       0.05,   # coastal ruin → new port
+    "ruin_decay_prob":         0.08,   # ruin reverts to plains per year
+    "collapse_to_plains_prob": 0.30,   # settlement → plains on collapse
+    "collapse_to_forest_prob": 0.15,   # settlement → forest on collapse
+    "expansion_range":         2,      # how far settlements can expand
 }
 
 # ── Settlement ────────────────────────────────────────────────────────────────
@@ -149,11 +155,21 @@ def _phase_growth(grid, settlements, params, rng, W, H):
         if not s.has_longship and s.wealth >= params["longship_wealth_threshold"]:
             s.has_longship = True
 
-        # Expansion: found a new settlement on an adjacent buildable cell
+        # Expansion: found a new settlement on a nearby buildable or forest cell
         if (s.food > params["expansion_food_threshold"] and
                 rng.random() < params["expansion_prob"]):
-            candidates = [(nx, ny) for nx, ny in _neighbors(s.x, s.y, W, H, diag=True)
-                          if grid[ny][nx] in BUILDABLE]
+            # Search within expansion_range (not just adjacent)
+            exp_range = int(params.get("expansion_range", 2))
+            candidates = []
+            for dy in range(-exp_range, exp_range + 1):
+                for dx in range(-exp_range, exp_range + 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nx, ny = s.x + dx, s.y + dy
+                    if 0 <= nx < W and 0 <= ny < H:
+                        c = grid[ny][nx]
+                        if c in BUILDABLE or c == FOREST:
+                            candidates.append((nx, ny))
             if candidates:
                 nx, ny = candidates[int(rng.integers(len(candidates)))]
                 grid[ny][nx] = SETTLEMENT
@@ -214,7 +230,7 @@ def _phase_conflict(grid, settlements, params, rng, W, H):
 
         # Immediate collapse from raid
         if target.food < params["collapse_threshold"] and target.alive:
-            _collapse(target, settlements, grid)
+            _collapse(target, settlements, grid, params, rng)
 
 
 def _phase_trade(grid, settlements, params, rng, W, H):
@@ -250,13 +266,14 @@ def _phase_winter(grid, settlements, params, rng, W, H):
         s.food -= params["winter_food_loss_base"] * severity
 
         if s.food < params["collapse_threshold"]:
-            _collapse(s, settlements, grid)
+            _collapse(s, settlements, grid, params, rng)
 
 
 def _phase_environment(grid, settlements, params, rng, W, H):
-    """Forest reclamation, ruin rebuilding, coastal port restoration."""
+    """Forest reclamation, ruin decay, ruin rebuilding, coastal port restoration."""
     alive_pos = {(s.x, s.y): s for s in settlements if s.alive}
     new_settlements = []
+    ruin_decay_prob = params.get("ruin_decay_prob", 0.08)
 
     for y in range(H):
         for x in range(W):
@@ -286,46 +303,83 @@ def _phase_environment(grid, settlements, params, rng, W, H):
                             rebuilt = True
                             break
 
-                # Coastal ruin may spontaneously become a port
-                if not rebuilt and _is_coastal(x, y, grid, W, H):
-                    if rng.random() < params["port_restore_prob"]:
-                        grid[y][x] = PORT
-                        new_s = Settlement(
-                            x=x, y=y,
-                            population=params["initial_population"] * 0.5,
-                            food=params["initial_food"],
-                            wealth=params["initial_wealth"],
-                            defense=params["initial_defense"],
-                            tech=0.0,
-                            has_port=True,
-                            has_longship=False,
-                            faction=len(settlements) + len(new_settlements),
-                        )
-                        new_settlements.append(new_s)
-                        alive_pos[(x, y)] = new_s
+                if not rebuilt:
+                    # Coastal ruin may spontaneously become a port
+                    if _is_coastal(x, y, grid, W, H):
+                        if rng.random() < params["port_restore_prob"]:
+                            grid[y][x] = PORT
+                            new_s = Settlement(
+                                x=x, y=y,
+                                population=params["initial_population"] * 0.5,
+                                food=params["initial_food"],
+                                wealth=params["initial_wealth"],
+                                defense=params["initial_defense"],
+                                tech=0.0,
+                                has_port=True,
+                                has_longship=False,
+                                faction=len(settlements) + len(new_settlements),
+                            )
+                            new_settlements.append(new_s)
+                            alive_pos[(x, y)] = new_s
+                            rebuilt = True
+
+                if not rebuilt:
+                    # Forest reclaims ruin if adjacent forest exists
+                    if any(grid[ny][nx] == FOREST
+                           for nx, ny in _neighbors(x, y, W, H, diag=True)):
+                        if rng.random() < params["reclaim_prob"]:
+                            grid[y][x] = FOREST
+                            rebuilt = True
+
+                if not rebuilt:
+                    # Ruin decays to empty plains over time
+                    if rng.random() < ruin_decay_prob:
+                        grid[y][x] = PLAINS
 
             elif cell in BUILDABLE:
-                # Adjacent forest may slowly reclaim land
+                # Adjacent forest (8-dir) may slowly reclaim land
                 if any(grid[ny][nx] == FOREST
-                       for nx, ny in _neighbors(x, y, W, H)):
+                       for nx, ny in _neighbors(x, y, W, H, diag=True)):
                     if rng.random() < params["reclaim_prob"]:
                         grid[y][x] = FOREST
 
     settlements.extend(new_settlements)
 
 
-def _collapse(s, settlements, grid):
-    """Mark settlement as dead, update grid to ruin, disperse population."""
+def _collapse(s, settlements, grid, params=None, rng=None):
+    """Mark settlement as dead. Becomes ruin, plains, or forest depending on context."""
     if not s.alive:
         return
     s.alive = False
-    grid[s.y][s.x] = RUIN
+
+    if params is None:
+        params = DEFAULT_PARAMS
+
+    # Determine what the cell becomes
+    W = len(grid[0])
+    H = len(grid)
+    collapse_to_plains_prob = params.get("collapse_to_plains_prob", 0.3)
+    collapse_to_forest_prob = params.get("collapse_to_forest_prob", 0.15)
+
+    roll = rng.random() if rng is not None else 0.5
+    # Adjacent forest increases chance of reverting to forest
+    adj_forest = sum(1 for nx, ny in _neighbors(s.x, s.y, W, H, diag=True)
+                     if grid[ny][nx] == FOREST)
+    forest_boost = adj_forest * 0.05
+
+    if roll < collapse_to_forest_prob + forest_boost:
+        grid[s.y][s.x] = FOREST
+    elif roll < collapse_to_forest_prob + forest_boost + collapse_to_plains_prob:
+        grid[s.y][s.x] = PLAINS
+    else:
+        grid[s.y][s.x] = RUIN
+
     # Disperse population to nearest friendly settlements
     if s.population > 0:
         friendly = [t for t in settlements
                     if t.alive and t.faction == s.faction and t is not s]
         if friendly:
-            per = s.population * DEFAULT_PARAMS["dispersal_fraction"] / len(friendly)
+            per = s.population * params.get("dispersal_fraction", 0.5) / len(friendly)
             for t in friendly:
                 t.population += per
 
@@ -367,20 +421,35 @@ def map_to_class(cell_value):
     return 0
 
 
-def monte_carlo(initial_grid, params, n_runs=500):
-    """Run n_runs simulations, return probability tensor (H, W, 6)."""
+def _run_single_sim(args):
+    """Worker function for parallel MC — must be top-level for pickling."""
+    initial_grid, params, seed = args
+    return run_simulation(initial_grid, params, rng_seed=seed)
+
+
+def monte_carlo(initial_grid, params, n_runs=500, n_workers=None):
+    """Run n_runs simulations in parallel, return probability tensor (H, W, 6)."""
     H      = len(initial_grid)
     W      = len(initial_grid[0])
     counts = np.zeros((H, W, 6), dtype=np.float64)
 
-    for seed in range(n_runs):
-        final_grid = run_simulation(initial_grid, params, rng_seed=seed)
+    if n_workers is None:
+        n_workers = max(1, cpu_count() - 1)
+
+    args = [(initial_grid, params, seed) for seed in range(n_runs)]
+
+    if n_workers > 1 and n_runs >= 4:
+        with Pool(n_workers) as pool:
+            results = pool.map(_run_single_sim, args, chunksize=max(1, n_runs // n_workers))
+    else:
+        results = [_run_single_sim(a) for a in args]
+
+    for final_grid in results:
         for y in range(H):
             for x in range(W):
                 counts[y, x, map_to_class(final_grid[y][x])] += 1
 
     total = counts.sum(axis=-1, keepdims=True)
-    # Where no runs reached a cell, fall back to uniform
     prob = np.where(total > 0, counts / total, 1.0 / 6.0)
     return prob
 
