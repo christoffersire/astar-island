@@ -55,13 +55,13 @@ DEFAULT_PARAMS = {
     "winter_food_loss_base": 0.7,
     "winter_severity_std":   0.2,
     # Environment
-    "reclaim_prob":            0.06,   # forest reclaims adjacent plains/empty/ruin
+    "reclaim_prob":            0.02,   # forest reclaims adjacent plains/empty/ruin
     "rebuild_prob":            0.08,   # settlement rebuilds adjacent ruin
     "rebuild_food_threshold":  3.0,
     "port_restore_prob":       0.05,   # coastal ruin → new port
     "ruin_decay_prob":         0.08,   # ruin reverts to plains per year
-    "collapse_to_plains_prob": 0.30,   # settlement → plains on collapse
-    "collapse_to_forest_prob": 0.15,   # settlement → forest on collapse
+    "collapse_to_plains_prob": 0.62,   # settlement → plains on collapse (calibrated from replay)
+    "collapse_to_forest_prob": 0.36,   # settlement → forest on collapse (calibrated from replay)
     "expansion_range":         2,      # how far settlements can expand
 }
 
@@ -358,18 +358,14 @@ def _collapse(s, settlements, grid, params=None, rng=None):
     # Determine what the cell becomes
     W = len(grid[0])
     H = len(grid)
-    collapse_to_plains_prob = params.get("collapse_to_plains_prob", 0.3)
-    collapse_to_forest_prob = params.get("collapse_to_forest_prob", 0.15)
+    collapse_to_plains_prob = params.get("collapse_to_plains_prob", 0.62)
+    collapse_to_forest_prob = params.get("collapse_to_forest_prob", 0.36)
 
     roll = rng.random() if rng is not None else 0.5
-    # Adjacent forest increases chance of reverting to forest
-    adj_forest = sum(1 for nx, ny in _neighbors(s.x, s.y, W, H, diag=True)
-                     if grid[ny][nx] == FOREST)
-    forest_boost = adj_forest * 0.05
 
-    if roll < collapse_to_forest_prob + forest_boost:
+    if roll < collapse_to_forest_prob:
         grid[s.y][s.x] = FOREST
-    elif roll < collapse_to_forest_prob + forest_boost + collapse_to_plains_prob:
+    elif roll < collapse_to_forest_prob + collapse_to_plains_prob:
         grid[s.y][s.x] = PLAINS
     else:
         grid[s.y][s.x] = RUIN
