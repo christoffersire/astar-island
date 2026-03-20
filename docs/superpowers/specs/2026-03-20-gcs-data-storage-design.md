@@ -1,7 +1,7 @@
 # GCS Data Storage for Astar Island
 
 **Date:** 2026-03-20
-**Status:** Draft
+**Status:** Approved
 
 ## Problem
 
