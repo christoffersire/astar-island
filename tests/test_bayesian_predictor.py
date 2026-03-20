@@ -345,7 +345,11 @@ class TestBayesianGridPredictor:
     def test_calibrated_priors(self):
         """Calibrated priors should override default priors."""
         grid = _make_grid(OCEAN)
-        custom = {OCEAN: [10.0, 5.0, 5.0, 5.0, 5.0, 5.0]}
+        # Calibrated priors use tuple key: (terrain, dist_bucket, adj_forests, is_coastal)
+        ctx = compute_cell_context(grid, 5, 5)
+        bucket = (int(OCEAN), min(ctx['dist_to_nearest_settlement'], 10),
+                  ctx['adjacent_forests'], ctx['is_coastal'])
+        custom = {bucket: [10.0, 5.0, 5.0, 5.0, 5.0, 5.0]}
         predictor = BayesianGridPredictor(grid, calibrated_priors=custom)
 
         # With custom prior, class 0 is less dominant than default (50)

@@ -264,22 +264,33 @@ class BayesianGridPredictor:
                                If None, uses get_prior_alpha.
         """
         self.grid = initial_grid
+        self.h = len(initial_grid)
+        self.w = len(initial_grid[0]) if self.h > 0 else 0
         self.calibrated_priors = calibrated_priors
 
-        self.cells = [[None] * W for _ in range(H)]
-        for y in range(H):
-            for x in range(W):
+        self.cells = [[None] * self.w for _ in range(self.h)]
+        for y in range(self.h):
+            for x in range(self.w):
                 terrain = initial_grid[y][x]
                 ctx = compute_cell_context(initial_grid, x, y)
                 alpha = self._get_prior(terrain, ctx)
                 self.cells[y][x] = DirichletCell(alpha)
 
     def _get_prior(self, terrain: int, context: dict) -> np.ndarray:
-        """Get prior alpha, using calibrated_priors if available."""
+        """Get prior alpha, using calibrated_priors if available.
+
+        Calibrated priors are keyed by (terrain, dist_bucket, adj_forests, is_coastal)
+        to match the bucket structure from calibrate_priors_from_ground_truth.
+        """
         if self.calibrated_priors is not None:
-            # Try lookup by terrain type
-            if terrain in self.calibrated_priors:
-                return np.array(self.calibrated_priors[terrain], dtype=np.float64)
+            bucket = (
+                int(terrain),
+                min(context.get('dist_to_nearest_settlement', 100), 10),
+                context.get('adjacent_forests', 0),
+                context.get('is_coastal', False),
+            )
+            if bucket in self.calibrated_priors:
+                return np.array(self.calibrated_priors[bucket], dtype=np.float64)
         return get_prior_alpha(terrain, context)
 
     def observe(self, vp_x: int, vp_y: int, vp_w: int, vp_h: int,
@@ -296,7 +307,7 @@ class BayesianGridPredictor:
             for ox in range(vp_w):
                 gy = vp_y + oy
                 gx = vp_x + ox
-                if 0 <= gy < H and 0 <= gx < W:
+                if 0 <= gy < self.h and 0 <= gx < self.w:
                     raw_terrain = grid_observation[oy][ox]
                     cls = TERRAIN_TO_CLASS.get(raw_terrain, 0)
                     self.cells[gy][gx].update(cls)
@@ -307,9 +318,9 @@ class BayesianGridPredictor:
         Each cell's prediction is the Dirichlet posterior mean with floor
         enforcement and renormalisation.
         """
-        pred = np.zeros((H, W, NUM_CLASSES))
-        for y in range(H):
-            for x in range(W):
+        pred = np.zeros((self.h, self.w, NUM_CLASSES))
+        for y in range(self.h):
+            for x in range(self.w):
                 pred[y, x] = self.cells[y][x].predict(floor=floor)
         return pred
 
@@ -320,9 +331,9 @@ class BayesianGridPredictor:
         Low-confidence cells get a higher floor (more hedging);
         high-confidence cells get a lower floor (sharper predictions).
         """
-        pred = np.zeros((H, W, NUM_CLASSES))
-        for y in range(H):
-            for x in range(W):
+        pred = np.zeros((self.h, self.w, NUM_CLASSES))
+        for y in range(self.h):
+            for x in range(self.w):
                 cell = self.cells[y][x]
                 conf = self._cell_confidence(cell)
                 # Interpolate: high confidence -> min_floor, low -> max_floor
@@ -331,10 +342,10 @@ class BayesianGridPredictor:
         return pred
 
     def get_uncertainty_map(self) -> np.ndarray:
-        """Return entropy map of shape (H, W)."""
-        ent = np.zeros((H, W))
-        for y in range(H):
-            for x in range(W):
+        """Return entropy map of shape (h, w)."""
+        ent = np.zeros((self.h, self.w))
+        for y in range(self.h):
+            for x in range(self.w):
                 ent[y, x] = self.cells[y][x].entropy()
         return ent
 
