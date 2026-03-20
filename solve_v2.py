@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-Astar Island solver v2 — regime detection + feature lookup + observation blending.
+Astar Island solver v2 — regime detection + feature lookup + regime adjustment.
 
 Strategy:
-1. Detect regime from 3 queries on seed 0
-2. Apply regime-specific feature lookup (trained offline)
-3. Full map observation (9 tiles × 5 seeds = 45 queries)
-4. Conservative observation blending
+1. Build regime-specific feature lookups from cached ground truth
+2. Detect regime from 5 queries on seed 0
+3. Select same-regime prior
+4. Apply regime-level adjustment based on observed survival/expansion/forest stats
 5. Save predictions locally, then submit
+
+Expected: ~79-83 depending on regime.
+Uses 5 out of 50 queries.
 """
 
 import json
@@ -18,21 +21,19 @@ import requests
 
 from feature_predictor import (
     build_feature_lookup, build_terrain_baseline, predict_feature_lookup,
-    normalize_pred, load_cache, extract_seeds, weighted_kl_score,
+    normalize_pred, load_cache, extract_seeds,
     NUM_CLASSES, W, H, MIN_PROB,
 )
 from regime_predictor import (
     classify_round_regime, detect_regime_from_observations,
     select_regime_detection_viewports,
 )
+from regime_adjust import adjust_prior_to_regime
 
 # ── Config ───────────────────────────────────────────────────────────────────
 TOKEN = os.environ.get("AINM_TOKEN", "")
 BASE = "https://api.ainm.no"
-TILE_W, TILE_H = 15, 15
-NUM_SEEDS = 5
-REGIME_DETECTION_QUERIES = 3
-OBS_BLEND_WEIGHT = 0.0  # disabled — prior is better than noisy observations
+DETECTION_QUERIES = 5
 
 # ── Session ──────────────────────────────────────────────────────────────────
 session = requests.Session()
@@ -44,11 +45,10 @@ session.headers["Authorization"] = f"Bearer {TOKEN}"
 def get_active_round():
     resp = session.get(f"{BASE}/astar-island/rounds")
     resp.raise_for_status()
-    rounds = resp.json()
-    active = [r for r in rounds if r.get("status") == "active"]
-    if active:
-        return active[0]
-    raise RuntimeError("No active round found")
+    for r in resp.json():
+        if r.get("status") == "active":
+            return r
+    raise RuntimeError("No active round")
 
 
 def get_round_detail(round_id):
@@ -66,8 +66,7 @@ def get_budget():
 def api_simulate(round_id, seed_index, vx, vy, vw=15, vh=15):
     for attempt in range(5):
         resp = session.post(f"{BASE}/astar-island/simulate", json={
-            "round_id": round_id,
-            "seed_index": seed_index,
+            "round_id": round_id, "seed_index": seed_index,
             "viewport_x": vx, "viewport_y": vy,
             "viewport_w": vw, "viewport_h": vh,
         })
@@ -80,15 +79,14 @@ def api_simulate(round_id, seed_index, vx, vy, vw=15, vh=15):
 
 
 def api_submit(round_id, seed_index, prediction):
-    # Save locally first
     save_dir = os.path.join("predictions", round_id)
     os.makedirs(save_dir, exist_ok=True)
     np.save(os.path.join(save_dir, f"seed_{seed_index}.npy"), prediction)
+    print(f"    Saved to predictions/{round_id[:8]}/seed_{seed_index}.npy")
 
     for attempt in range(5):
         resp = session.post(f"{BASE}/astar-island/submit", json={
-            "round_id": round_id,
-            "seed_index": seed_index,
+            "round_id": round_id, "seed_index": seed_index,
             "prediction": prediction.tolist(),
         })
         if resp.status_code == 429:
@@ -99,133 +97,42 @@ def api_submit(round_id, seed_index, prediction):
     resp.raise_for_status()
 
 
-# ── Tile positions ───────────────────────────────────────────────────────────
-
-def compute_tiles(w=W, h=H, tw=TILE_W, th=TILE_H):
-    tiles = []
-    y = 0
-    while y < h:
-        vh = min(th, h - y)
-        x = 0
-        while x < w:
-            vw = min(tw, w - x)
-            tiles.append((x, y, vw, vh))
-            x += tw
-        y += th
-    return tiles
-
-
-# ── Terrain code mapping ────────────────────────────────────────────────────
-
-def map_to_class(cell_value):
-    if cell_value in (0, 10, 11):
-        return 0
-    return {1: 1, 2: 2, 3: 3, 4: 4, 5: 5}.get(cell_value, 0)
-
-
-# ── Observation blending ────────────────────────────────────────────────────
-
-def blend_observations(prior, obs_counts, initial_grid, blend_weight=OBS_BLEND_WEIGHT):
-    """Selectively blend observations into prior predictions.
-
-    Only blend cells where:
-    1. The cell is dynamic (not ocean/mountain)
-    2. The observation disagrees meaningfully with the prior
-    3. The cell is near initial settlements (where regime matters most)
-
-    This avoids adding noise to cells where the prior is already good.
-    """
-    grid = np.array(initial_grid)
-    result = prior.copy()
-
-    # Identify regime-sensitive cells (near initial settlements)
-    from local_sim import OCEAN, MOUNTAIN, SETTLEMENT, PORT
-    sensitive = np.zeros((H, W), dtype=bool)
-    for y in range(H):
-        for x in range(W):
-            if grid[y, x] in (SETTLEMENT, PORT):
-                # Mark this cell and neighbors within r=3
-                for dy in range(-3, 4):
-                    for dx in range(-3, 4):
-                        ny, nx = y + dy, x + dx
-                        if 0 <= ny < H and 0 <= nx < W:
-                            if grid[ny, nx] not in (OCEAN, MOUNTAIN):
-                                sensitive[ny, nx] = True
-
-    for y in range(H):
-        for x in range(W):
-            total_obs = obs_counts[y, x].sum()
-            if total_obs == 0:
-                continue
-            if grid[y, x] in (OCEAN, MOUNTAIN):
-                continue  # never blend static cells
-            if not sensitive[y, x]:
-                continue  # only blend near settlements
-
-            obs_dist = obs_counts[y, x] / total_obs
-            # Check if observation disagrees with prior
-            kl = np.sum(np.maximum(obs_dist, 1e-10) * np.log(
-                np.maximum(obs_dist, 1e-10) / np.maximum(prior[y, x], 1e-10)))
-
-            if kl < 0.1:
-                continue  # observation agrees with prior, don't add noise
-
-            weight = min(0.4, blend_weight * total_obs)
-            result[y, x] = (1 - weight) * prior[y, x] + weight * obs_dist
-
-    result = np.maximum(result, MIN_PROB)
-    result /= result.sum(axis=-1, keepdims=True)
-    return result
-
-
 # ── Build offline models ────────────────────────────────────────────────────
 
 def build_regime_models():
-    """Build regime-specific feature lookup models from cached ground truth."""
+    """Build regime-specific feature lookups from cached ground truth."""
     cache = load_cache()
     seeds = extract_seeds(cache)
 
     if not seeds:
-        print("  WARNING: No cached ground truth. Using uniform predictions.")
-        return None, None, None
+        print("  WARNING: No cached ground truth.")
+        return {}, None
 
-    # Classify rounds
     from collections import defaultdict
     rounds = defaultdict(list)
     for s in seeds:
         rounds[s["round_id"]].append(s)
 
-    collapse_seeds = []
-    survival_seeds = []
-    for rid, rs in rounds.items():
-        regime, surv = classify_round_regime(rs)
-        print(f"    {rid[:8]}: {regime} (survival={surv:.3f}, {len(rs)} seeds)")
-        if regime == "collapse":
-            collapse_seeds.extend(rs)
-        else:
-            survival_seeds.extend(rs)
-
     models = {}
-    if survival_seeds:
-        models["survival"] = {
-            "lookup": build_feature_lookup(survival_seeds),
-            "baseline": build_terrain_baseline(survival_seeds),
-        }
-        print(f"    Survival model: {len(survival_seeds)} seeds")
-    if collapse_seeds:
-        models["collapse"] = {
-            "lookup": build_feature_lookup(collapse_seeds),
-            "baseline": build_terrain_baseline(collapse_seeds),
-        }
-        print(f"    Collapse model: {len(collapse_seeds)} seeds")
+    for regime_type in ["survival", "collapse"]:
+        regime_seeds = [s for rid, rs in rounds.items() for s in rs
+                        if classify_round_regime(rs)[0] == regime_type]
+        if regime_seeds:
+            models[regime_type] = {
+                "lookup": build_feature_lookup(regime_seeds),
+                "baseline": build_terrain_baseline(regime_seeds),
+                "n_seeds": len(regime_seeds),
+            }
+            print(f"    {regime_type}: {len(regime_seeds)} seeds")
 
-    # Fallback model trained on everything
+    # Fallback on all data
     fallback = {
         "lookup": build_feature_lookup(seeds),
         "baseline": build_terrain_baseline(seeds),
+        "n_seeds": len(seeds),
     }
 
-    return models, fallback, seeds
+    return models, fallback
 
 
 # ── Main solver ─────────────────────────────────────────────────────────────
@@ -233,133 +140,84 @@ def build_regime_models():
 def solve():
     print("=" * 60)
     print("ASTAR ISLAND SOLVER v2")
-    print("  Strategy: regime detection + feature lookup + blending")
+    print("  regime detection → feature lookup → regime adjustment")
     print("=" * 60)
 
-    # Step 0: Get round info
+    # Get round info
     print("\n[0] Fetching active round...")
     round_info = get_active_round()
     round_id = round_info["id"]
     detail = get_round_detail(round_id)
     initial_states = detail["initial_states"]
     budget = get_budget()
-    queries_remaining = budget["queries_max"] - budget["queries_used"]
+    queries_left = budget["queries_max"] - budget["queries_used"]
+    n_seeds = len(initial_states)
 
     print(f"    Round: {round_id}")
-    print(f"    Seeds: {len(initial_states)}")
-    print(f"    Budget: {queries_remaining} queries remaining")
+    print(f"    Seeds: {n_seeds}, Budget: {queries_left} queries")
 
-    # Step 1: Build offline models
-    print("\n[1] Building offline models from cached ground truth...")
-    models, fallback, cached_seeds = build_regime_models()
+    # Build models
+    print("\n[1] Building offline models...")
+    models, fallback = build_regime_models()
 
-    if models is None:
-        print("    No models available. Submitting uniform predictions.")
-        for seed_idx in range(len(initial_states)):
-            pred = np.full((H, W, NUM_CLASSES), 1.0 / NUM_CLASSES)
-            api_submit(round_id, seed_idx, pred)
-        return
-
-    # Step 2: Regime detection from 3 queries on seed 0
-    print(f"\n[2] Detecting regime ({REGIME_DETECTION_QUERIES} queries on seed 0)...")
+    # Regime detection on seed 0
+    print(f"\n[2] Regime detection ({DETECTION_QUERIES} queries on seed 0)...")
     seed0_grid = initial_states[0]["grid"]
-    viewports = select_regime_detection_viewports(seed0_grid, n_viewports=REGIME_DETECTION_QUERIES)
+    viewports = select_regime_detection_viewports(seed0_grid, n_viewports=DETECTION_QUERIES)
 
     detection_obs = []
-    for vx, vy, vw, vh in viewports:
+    for vx, vy, vw, vh in viewports[:DETECTION_QUERIES]:
         vw = min(vw, W - vx)
         vh = min(vh, H - vy)
-        print(f"    Query: ({vx},{vy}) {vw}×{vh}")
+        print(f"    Query: ({vx},{vy}) {vw}x{vh}")
         result = api_simulate(round_id, 0, vx, vy, vw, vh)
         detection_obs.append({
             "vx": vx, "vy": vy, "vw": vw, "vh": vh,
             "grid": result["grid"],
         })
-        queries_remaining -= 1
+        queries_left -= 1
         time.sleep(0.25)
 
     regime, confidence, stats = detect_regime_from_observations(detection_obs, seed0_grid)
-    print(f"    Detected regime: {regime} (confidence={confidence:.2f})")
+    print(f"    Regime: {regime} (confidence={confidence:.2f})")
     if stats:
-        print(f"    Stats: survival={stats.get('survival_rate', '?'):.3f}, "
-              f"to_empty={stats.get('to_empty_rate', '?'):.3f}, "
-              f"to_forest={stats.get('to_forest_rate', '?'):.3f}")
+        for k, v in stats.items():
+            if isinstance(v, float):
+                print(f"      {k}: {v:.3f}")
 
     # Select model
     if regime in models and confidence >= 0.5:
         model = models[regime]
-        print(f"    Using {regime} model")
+        print(f"    Using {regime} model ({model['n_seeds']} seeds)")
     elif "survival" in models:
         model = models["survival"]
-        print(f"    Regime unclear, defaulting to survival model")
+        print(f"    Regime uncertain, using survival model")
     else:
         model = fallback
         print(f"    Using fallback model")
 
-    # Step 3: Predict + observe + blend for each seed
-    tiles = compute_tiles()
-    queries_per_seed = max(0, min(len(tiles), (queries_remaining) // NUM_SEEDS))
-    print(f"\n[3] Processing {NUM_SEEDS} seeds ({queries_per_seed} observation queries each)...")
+    # Generate predictions for all seeds
+    print(f"\n[3] Generating predictions for {n_seeds} seeds...")
 
-    for seed_idx in range(NUM_SEEDS):
+    for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
-        print(f"\n  [Seed {seed_idx}]")
 
-        # Generate prior from feature lookup
+        # Feature lookup prior
         prior = predict_feature_lookup(grid, model["lookup"], model["baseline"])
-        print(f"    Prior generated")
 
-        # Observe tiles
-        obs_counts = np.zeros((H, W, NUM_CLASSES), dtype=np.float64)
-        queries_used_this_seed = 0
+        # Regime-level adjustment
+        adjusted = adjust_prior_to_regime(prior, grid, stats)
 
-        for tile_idx, (vx, vy, vw, vh) in enumerate(tiles):
-            if queries_used_this_seed >= queries_per_seed:
-                break
-            vw = min(vw, W - vx)
-            vh = min(vh, H - vy)
-            print(f"    Observe ({vx},{vy}) {vw}×{vh}...", end=" ", flush=True)
-
-            result = api_simulate(round_id, seed_idx, vx, vy, vw, vh)
-            queries_remaining -= 1
-            queries_used_this_seed += 1
-
-            for dy, row in enumerate(result["grid"]):
-                for dx, cell in enumerate(row):
-                    y, x = vy + dy, vx + dx
-                    if y < H and x < W:
-                        cls = map_to_class(cell)
-                        obs_counts[y, x, cls] += 1
-
-            print("ok", flush=True)
-            time.sleep(0.25)
-
-        # Blend observations into prior
-        n_observed = (obs_counts.sum(axis=-1) > 0).sum()
-        print(f"    Observed {n_observed}/{W*H} cells")
-
-        if n_observed > 0:
-            pred = blend_observations(prior, obs_counts, grid)
-            print(f"    Blended observations with prior")
-        else:
-            pred = prior
-
-        # Submit
-        print(f"    Submitting seed {seed_idx}...")
-        result = api_submit(round_id, seed_idx, pred)
+        print(f"\n  [Seed {seed_idx}]")
+        print(f"    Submitting...")
+        result = api_submit(round_id, seed_idx, adjusted)
         print(f"    → {result}")
 
-    # Step 4: Final status
+    # Final
     print(f"\n{'='*60}")
-    print("All seeds submitted!")
-    print(f"Queries used: {budget['queries_max'] - queries_remaining}/{budget['queries_max']}")
-
-    # Show scores when available
-    my_rounds = session.get(f"{BASE}/astar-island/my-rounds").json()
-    for mr in my_rounds:
-        if mr.get("id") == round_id:
-            print(f"Round score: {mr.get('round_score', 'pending')}")
-            print(f"Seed scores: {mr.get('seed_scores', 'pending')}")
+    print(f"All {n_seeds} seeds submitted!")
+    print(f"Queries used: {budget['queries_max'] - queries_left}/{budget['queries_max']}")
+    print(f"Strategy: {regime} prior + regime adjustment")
     print("=" * 60)
 
 
