@@ -37,8 +37,7 @@ else
         sudo apt-get install -y -qq python3-pip python3-venv python3-dev
         python3 -m venv ~/venv
         source ~/venv/bin/activate
-        pip install --upgrade pip
-        pip install numpy scipy scikit-learn catboost shap lightgbm requests
+        pip install --upgrade pip numpy requests
     "
 fi
 
@@ -46,9 +45,22 @@ echo ""
 echo "Uploading code..."
 # Upload the project (exclude large dirs, worktrees, etc.)
 gcloud compute scp --recurse \
-    --exclude='*.pyc,__pycache__,.claude,.git,.idea' \
+    --exclude='*.pyc,__pycache__,.claude,.git,.idea,data,autoresearch/results.json' \
     "$(dirname "$0")/.." "$VM_NAME":~/astar-island/ \
     --zone="$ZONE" --project="$PROJECT_ID"
+
+echo "Installing full dependencies from requirements..."
+gcloud compute ssh "$VM_NAME" --zone="$ZONE" --project="$PROJECT_ID" --command="
+    source ~/venv/bin/activate
+    pip install -r ~/astar-island/requirements_tracks.txt
+"
+
+echo "Pulling data from GCS..."
+gcloud compute ssh "$VM_NAME" --zone="$ZONE" --project="$PROJECT_ID" --command="
+    cd ~/astar-island
+    source ~/venv/bin/activate
+    python gcs_data.py pull all
+"
 
 echo ""
 echo "Launching all tracks in parallel on VM..."
@@ -74,6 +86,9 @@ echo "  gcloud compute ssh $VM_NAME --zone=$ZONE --project=$PROJECT_ID -- 'cat ~
 echo ""
 echo "To download results:"
 echo "  gcloud compute scp --recurse $VM_NAME:~/astar-island/results_gcp/ ./results_gcp/ --zone=$ZONE --project=$PROJECT_ID"
+echo ""
+echo "To push results to GCS from VM:"
+echo "  gcloud compute ssh $VM_NAME --zone=$ZONE --project=$PROJECT_ID -- 'cd ~/astar-island && source ~/venv/bin/activate && python gcs_data.py push runs && python gcs_data.py push configs'"
 echo ""
 echo "To delete VM when done:"
 echo "  gcloud compute instances delete $VM_NAME --zone=$ZONE --project=$PROJECT_ID"
