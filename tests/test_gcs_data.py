@@ -220,5 +220,30 @@ class TestSyncAll(unittest.TestCase):
         self.assertIn("autoresearch", result)
 
 
+class TestCLI(unittest.TestCase):
+    def test_parse_push_replays(self):
+        from gcs_data import build_parser
+        parser = build_parser()
+        args = parser.parse_args(["push", "replays", "--round", "abc-123"])
+        self.assertEqual(args.direction, "push")
+        self.assertEqual(args.category, "replays")
+        self.assertEqual(args.round, "abc-123")
+
+    def test_parse_pull_all(self):
+        from gcs_data import build_parser
+        parser = build_parser()
+        args = parser.parse_args(["pull", "all"])
+        self.assertEqual(args.direction, "pull")
+        self.assertEqual(args.category, "all")
+
+    def test_parse_list_replays(self):
+        from gcs_data import build_parser
+        parser = build_parser()
+        args = parser.parse_args(["list", "replays", "--round", "abc-123"])
+        self.assertEqual(args.direction, "list")
+        self.assertEqual(args.category, "replays")
+        self.assertEqual(args.round, "abc-123")
+
+
 if __name__ == "__main__":
     unittest.main()

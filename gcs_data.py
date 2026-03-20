@@ -425,3 +425,80 @@ def sync_all(direction):
         print(f"  {category}: {stats}")
 
     return results
+
+
+def build_parser():
+    """Build the argparse parser for CLI usage."""
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Sync Astar Island data with GCS bucket"
+    )
+    parser.add_argument("direction", choices=["push", "pull", "list"],
+                        help="push/pull data or list available data")
+    parser.add_argument("category", choices=["replays", "configs", "runs",
+                                              "autoresearch", "all"],
+                        help="Data category to sync")
+    parser.add_argument("--round", type=str, default=None,
+                        help="Specific round ID (for replays/runs)")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Specific seed index (for replays)")
+    return parser
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    print(f"GCS bucket: gs://{BUCKET_NAME}")
+
+    if args.direction == "list":
+        if args.category == "replays":
+            results = list_replays(round_id=args.round, seed_index=args.seed)
+            # Group by round
+            rounds = {}
+            for r in results:
+                parts = r["name"].split("/")
+                rid = parts[1] if len(parts) > 1 else "unknown"
+                rounds.setdefault(rid, []).append(r)
+            for rid, blobs in sorted(rounds.items()):
+                print(f"  {rid}: {len(blobs)} files")
+            print(f"Total: {len(results)} files")
+        else:
+            print(f"list not supported for '{args.category}' — use 'replays'")
+        return
+
+    if args.category == "all":
+        sync_all(args.direction)
+    elif args.category == "replays":
+        if args.direction == "push":
+            if args.round:
+                upload_replays(args.round, seed_index=args.seed)
+            else:
+                replays_dir = os.path.join("data", "replays")
+                if os.path.exists(replays_dir):
+                    for round_id in sorted(os.listdir(replays_dir)):
+                        if os.path.isdir(os.path.join(replays_dir, round_id)):
+                            print(f"Round {round_id[:8]}...")
+                            upload_replays(round_id, seed_index=args.seed)
+        elif args.direction == "pull":
+            if args.round:
+                download_replays(args.round, seed_index=args.seed)
+            else:
+                # Pull all replays
+                client = _get_client()
+                blobs = client.list_blobs(BUCKET_NAME, prefix="replays/")
+                for blob in blobs:
+                    local_path = gcs_to_local(blob.name)
+                    os.makedirs(os.path.dirname(local_path), exist_ok=True)
+                    blob.download_to_filename(local_path, retry=RETRY)
+                    print(f"  {blob.name} -> {local_path}")
+    elif args.category == "configs":
+        sync_configs(args.direction)
+    elif args.category == "runs":
+        sync_runs(args.direction)
+    elif args.category == "autoresearch":
+        sync_autoresearch(args.direction)
+
+
+if __name__ == "__main__":
+    main()
