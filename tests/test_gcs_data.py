@@ -83,5 +83,60 @@ class TestDownloadFile(unittest.TestCase):
             mock_blob.download_to_filename.assert_called_once()
 
 
+class TestUploadReplays(unittest.TestCase):
+    @patch("gcs_data.upload_file")
+    def test_upload_replays_sets_metadata(self, mock_upload):
+        """upload_replays should set round_id, seed_index, sim_seed metadata."""
+        mock_upload.return_value = "replays/test-round/seed_0/replay_42.json"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            round_id = "test-round-123"
+            seed_dir = os.path.join(tmpdir, "seed_0")
+            os.makedirs(seed_dir)
+            with open(os.path.join(seed_dir, "replay_42.json"), "w") as f:
+                json.dump({"test": True}, f)
+
+            with patch("gcs_data.os.path.join", side_effect=os.path.join), \
+                 patch("gcs_data.os.path.exists", return_value=True), \
+                 patch("gcs_data.os.listdir") as mock_listdir, \
+                 patch("gcs_data.os.path.isdir", return_value=True):
+                mock_listdir.side_effect = [["seed_0"], ["replay_42.json"]]
+
+                from gcs_data import upload_replays
+                result = upload_replays(round_id)
+                self.assertEqual(result["uploaded"], 1)
+                self.assertEqual(result["failed"], 0)
+
+                # Verify metadata was passed
+                call_args = mock_upload.call_args
+                metadata = call_args[1].get("metadata") or call_args[0][2]
+                self.assertEqual(metadata["round_id"], round_id)
+                self.assertEqual(metadata["sim_seed"], "42")
+
+
+class TestListReplays(unittest.TestCase):
+    @patch("gcs_data._get_client")
+    def test_list_replays_filters_by_round(self, mock_get_client):
+        """list_replays should query with round_id prefix."""
+        mock_blob = MagicMock()
+        mock_blob.name = "replays/abc-123/seed_0/replay_1.json"
+        mock_blob.size = 1000
+        mock_blob.updated = "2026-03-20"
+        mock_blob.metadata = {"round_id": "abc-123"}
+
+        client = MagicMock()
+        mock_get_client.return_value = client
+        client.list_blobs.return_value = [mock_blob]
+
+        from gcs_data import list_replays
+        results = list_replays(round_id="abc-123")
+        client.list_blobs.assert_called_once()
+        # Verify prefix includes round_id
+        call_args = client.list_blobs.call_args
+        self.assertIn("abc-123", call_args[1].get("prefix", call_args[0][1] if len(call_args[0]) > 1 else ""))
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["name"], "replays/abc-123/seed_0/replay_1.json")
+
+
 if __name__ == "__main__":
     unittest.main()

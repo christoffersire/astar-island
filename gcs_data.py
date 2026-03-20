@@ -155,3 +155,105 @@ def download_file(gcs_path, local_path=None):
     blob = bucket.blob(gcs_path)
     blob.download_to_filename(local_path, retry=RETRY)
     return local_path
+
+
+def upload_replays(round_id, seed_index=None):
+    """Upload replay files for a round (optionally a specific seed) to GCS.
+
+    Automatically sets metadata from replay content.
+
+    Returns:
+        dict with 'uploaded' count and 'failed' count.
+    """
+    base = os.path.join("data", "replays", round_id)
+    if not os.path.exists(base):
+        print(f"  SKIP (missing): {base}", file=sys.stderr)
+        return {"uploaded": 0, "failed": 0}
+
+    seeds = [f"seed_{seed_index}"] if seed_index is not None else sorted(
+        d for d in os.listdir(base) if d.startswith("seed_")
+    )
+
+    uploaded, failed = 0, 0
+    uploader = _uploader_id()
+
+    for seed_dir_name in seeds:
+        seed_dir = os.path.join(base, seed_dir_name)
+        if not os.path.isdir(seed_dir):
+            continue
+
+        for fname in sorted(os.listdir(seed_dir)):
+            local_path = os.path.join(seed_dir, fname)
+            gcs_path = local_to_gcs(local_path)
+
+            metadata = {
+                "round_id": round_id,
+                "seed_index": seed_dir_name.split("_")[1],
+                "uploaded_by": uploader,
+                "uploaded_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+            # Extract sim_seed from replay JSON filename
+            if fname.startswith("replay_") and fname.endswith(".json"):
+                sim_seed = fname.replace("replay_", "").replace(".json", "")
+                metadata["sim_seed"] = sim_seed
+
+            try:
+                upload_file(local_path, gcs_path, metadata=metadata)
+                uploaded += 1
+                print(f"  {gcs_path}")
+            except Exception as e:
+                failed += 1
+                print(f"  FAIL {gcs_path}: {e}", file=sys.stderr)
+
+    return {"uploaded": uploaded, "failed": failed}
+
+
+def download_replays(round_id, seed_index=None):
+    """Download replay files for a round from GCS.
+
+    Returns:
+        dict with 'downloaded' count.
+    """
+    prefix = f"replays/{round_id}/"
+    if seed_index is not None:
+        prefix += f"seed_{seed_index}/"
+
+    client = _get_client()
+    blobs = client.list_blobs(BUCKET_NAME, prefix=prefix)
+
+    downloaded = 0
+    for blob in blobs:
+        local_path = gcs_to_local(blob.name)
+        os.makedirs(os.path.dirname(local_path), exist_ok=True)
+        blob.download_to_filename(local_path, retry=RETRY)
+        downloaded += 1
+        print(f"  {blob.name} -> {local_path}")
+
+    return {"downloaded": downloaded}
+
+
+def list_replays(round_id=None, seed_index=None):
+    """List available replays in the bucket.
+
+    Returns:
+        List of dicts with 'name' and 'metadata' keys.
+    """
+    prefix = "replays/"
+    if round_id:
+        prefix += f"{round_id}/"
+        if seed_index is not None:
+            prefix += f"seed_{seed_index}/"
+
+    client = _get_client()
+    blobs = client.list_blobs(BUCKET_NAME, prefix=prefix)
+
+    results = []
+    for blob in blobs:
+        results.append({
+            "name": blob.name,
+            "size": blob.size,
+            "updated": str(blob.updated),
+            "metadata": blob.metadata or {},
+        })
+    return results
