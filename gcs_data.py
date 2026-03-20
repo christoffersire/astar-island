@@ -257,3 +257,171 @@ def list_replays(round_id=None, seed_index=None):
             "metadata": blob.metadata or {},
         })
     return results
+
+
+def sync_configs(direction):
+    """Push or pull config files.
+
+    Args:
+        direction: "push" or "pull"
+
+    Returns:
+        dict with 'synced' count and 'skipped' count.
+    """
+    synced, skipped = 0, 0
+
+    if direction == "push":
+        for gcs_path, local_path in CONFIG_FILES:
+            result = upload_file(local_path, gcs_path)
+            if result:
+                synced += 1
+                print(f"  {local_path} -> gs://{BUCKET_NAME}/{gcs_path}")
+            else:
+                skipped += 1
+        # Also push ground truth cache
+        gt_local = "data/ground_truth_cache.json"
+        result = upload_file(gt_local, "ground_truth/ground_truth_cache.json")
+        if result:
+            synced += 1
+            print(f"  {gt_local} -> gs://{BUCKET_NAME}/ground_truth/ground_truth_cache.json")
+        else:
+            skipped += 1
+
+    elif direction == "pull":
+        for gcs_path, local_path in CONFIG_FILES:
+            try:
+                download_file(gcs_path, local_path)
+                synced += 1
+                print(f"  gs://{BUCKET_NAME}/{gcs_path} -> {local_path}")
+            except Exception:
+                skipped += 1
+        # Also pull ground truth cache
+        try:
+            download_file("ground_truth/ground_truth_cache.json", "data/ground_truth_cache.json")
+            synced += 1
+        except Exception:
+            skipped += 1
+
+    return {"synced": synced, "skipped": skipped}
+
+
+def sync_runs(direction):
+    """Push or pull prediction run outputs.
+
+    Returns:
+        dict with 'synced' count.
+    """
+    synced = 0
+
+    if direction == "push":
+        runs_dir = os.path.join("data", "runs")
+        if not os.path.exists(runs_dir):
+            return {"synced": 0}
+        for round_id in sorted(os.listdir(runs_dir)):
+            round_dir = os.path.join(runs_dir, round_id)
+            if not os.path.isdir(round_dir):
+                continue
+            for fname in sorted(os.listdir(round_dir)):
+                local_path = os.path.join(round_dir, fname)
+                gcs_path = f"runs/{round_id}/{fname}"
+                result = upload_file(local_path, gcs_path)
+                if result:
+                    synced += 1
+                    print(f"  {local_path} -> gs://{BUCKET_NAME}/{gcs_path}")
+
+    elif direction == "pull":
+        client = _get_client()
+        blobs = client.list_blobs(BUCKET_NAME, prefix="runs/")
+        for blob in blobs:
+            local_path = gcs_to_local(blob.name)
+            os.makedirs(os.path.dirname(local_path), exist_ok=True)
+            blob.download_to_filename(local_path, retry=RETRY)
+            synced += 1
+            print(f"  gs://{BUCKET_NAME}/{blob.name} -> {local_path}")
+
+    return {"synced": synced}
+
+
+def sync_autoresearch(direction):
+    """Push or pull autoresearch results.
+
+    Only syncs results.json, not code files.
+
+    Returns:
+        dict with 'synced' count.
+    """
+    local_path = os.path.join("autoresearch", "results.json")
+    gcs_path = "autoresearch/results.json"
+
+    if direction == "push":
+        result = upload_file(local_path, gcs_path)
+        if result:
+            print(f"  {local_path} -> gs://{BUCKET_NAME}/{gcs_path}")
+            return {"synced": 1}
+        return {"synced": 0}
+
+    elif direction == "pull":
+        try:
+            download_file(gcs_path, local_path)
+            print(f"  gs://{BUCKET_NAME}/{gcs_path} -> {local_path}")
+            return {"synced": 1}
+        except Exception:
+            print(f"  SKIP: {gcs_path} not found in bucket", file=sys.stderr)
+            return {"synced": 0}
+
+    return {"synced": 0}
+
+
+def sync_all(direction):
+    """Sync all data categories.
+
+    Args:
+        direction: "push" or "pull"
+
+    Returns:
+        dict summarizing results per category.
+    """
+    results = {}
+
+    print(f"\n--- Configs ---")
+    results["configs"] = sync_configs(direction)
+
+    print(f"\n--- Runs ---")
+    results["runs"] = sync_runs(direction)
+
+    print(f"\n--- Autoresearch ---")
+    results["autoresearch"] = sync_autoresearch(direction)
+
+    print(f"\n--- Replays ---")
+    if direction == "push":
+        replays_dir = os.path.join("data", "replays")
+        total_uploaded, total_failed = 0, 0
+        if os.path.exists(replays_dir):
+            for round_id in sorted(os.listdir(replays_dir)):
+                if not os.path.isdir(os.path.join(replays_dir, round_id)):
+                    continue
+                print(f"  Round {round_id[:8]}...")
+                r = upload_replays(round_id)
+                total_uploaded += r["uploaded"]
+                total_failed += r["failed"]
+        results["replays"] = {"uploaded": total_uploaded, "failed": total_failed}
+    elif direction == "pull":
+        # Get unique round_ids from blob names and use download_replays
+        client = _get_client()
+        round_ids = set()
+        for blob in client.list_blobs(BUCKET_NAME, prefix="replays/"):
+            parts = blob.name.split("/")
+            if len(parts) >= 2:
+                round_ids.add(parts[1])
+        total_downloaded = 0
+        for round_id in sorted(round_ids):
+            print(f"  Round {round_id[:8]}...")
+            r = download_replays(round_id)
+            total_downloaded += r["downloaded"]
+        results["replays"] = {"downloaded": total_downloaded}
+
+    print(f"\n--- Summary ---")
+    for category, stats in results.items():
+        print(f"  {category}: {stats}")
+
+    return results

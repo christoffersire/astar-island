@@ -138,5 +138,87 @@ class TestListReplays(unittest.TestCase):
         self.assertEqual(results[0]["name"], "replays/abc-123/seed_0/replay_1.json")
 
 
+class TestSyncConfigs(unittest.TestCase):
+    def test_config_files_list_matches_spec(self):
+        """CONFIG_FILES should contain the three files from the spec."""
+        from gcs_data import CONFIG_FILES
+        gcs_names = [gcs for gcs, _ in CONFIG_FILES]
+        self.assertIn("configs/optimized_params_v2.json", gcs_names)
+        self.assertIn("configs/calibrated_priors.json", gcs_names)
+        self.assertIn("configs/family_bank.json", gcs_names)
+
+    @patch("gcs_data.upload_file")
+    def test_sync_configs_push_calls_upload_for_each(self, mock_upload):
+        """sync_configs push should attempt to upload each config file."""
+        mock_upload.return_value = "uploaded"
+        from gcs_data import sync_configs, CONFIG_FILES
+        result = sync_configs("push")
+        # CONFIG_FILES (3) + ground_truth_cache (1) = 4 calls
+        self.assertEqual(mock_upload.call_count, len(CONFIG_FILES) + 1)
+        self.assertGreaterEqual(result["synced"], 1)
+
+    @patch("gcs_data.download_file")
+    def test_sync_configs_pull_calls_download(self, mock_download):
+        """sync_configs pull should download each config file."""
+        mock_download.return_value = "downloaded"
+        from gcs_data import sync_configs, CONFIG_FILES
+        result = sync_configs("pull")
+        # CONFIG_FILES (3) + ground_truth_cache (1) = 4 calls
+        self.assertEqual(mock_download.call_count, len(CONFIG_FILES) + 1)
+
+
+class TestSyncRuns(unittest.TestCase):
+    @patch("gcs_data.upload_file")
+    @patch("gcs_data.os.listdir")
+    @patch("gcs_data.os.path.isdir", return_value=True)
+    @patch("gcs_data.os.path.exists", return_value=True)
+    def test_sync_runs_push(self, mock_exists, mock_isdir, mock_listdir, mock_upload):
+        """sync_runs push should upload all .npy files."""
+        mock_listdir.side_effect = [["round-abc"], ["seed_0.npy", "seed_1.npy"]]
+        mock_upload.return_value = "uploaded"
+        from gcs_data import sync_runs
+        result = sync_runs("push")
+        self.assertEqual(result["synced"], 2)
+
+
+class TestSyncAutoresearch(unittest.TestCase):
+    @patch("gcs_data.upload_file")
+    def test_sync_autoresearch_push(self, mock_upload):
+        """sync_autoresearch push should upload results.json."""
+        mock_upload.return_value = "uploaded"
+        from gcs_data import sync_autoresearch
+        result = sync_autoresearch("push")
+        self.assertEqual(result["synced"], 1)
+        mock_upload.assert_called_once()
+
+    @patch("gcs_data.download_file", side_effect=Exception("not found"))
+    def test_sync_autoresearch_pull_missing(self, mock_download):
+        """sync_autoresearch pull should handle missing file gracefully."""
+        from gcs_data import sync_autoresearch
+        result = sync_autoresearch("pull")
+        self.assertEqual(result["synced"], 0)
+
+
+class TestSyncAll(unittest.TestCase):
+    @patch("gcs_data.sync_configs")
+    @patch("gcs_data.sync_runs")
+    @patch("gcs_data.sync_autoresearch")
+    @patch("gcs_data.os.path.exists", return_value=False)
+    def test_sync_all_push_calls_all_categories(self, mock_exists, mock_auto, mock_runs, mock_configs):
+        """sync_all push should call sync on configs, runs, autoresearch."""
+        mock_configs.return_value = {"synced": 3, "skipped": 0}
+        mock_runs.return_value = {"synced": 0}
+        mock_auto.return_value = {"synced": 1}
+
+        from gcs_data import sync_all
+        result = sync_all("push")
+        mock_configs.assert_called_once_with("push")
+        mock_runs.assert_called_once_with("push")
+        mock_auto.assert_called_once_with("push")
+        self.assertIn("configs", result)
+        self.assertIn("runs", result)
+        self.assertIn("autoresearch", result)
+
+
 if __name__ == "__main__":
     unittest.main()
