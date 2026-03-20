@@ -343,18 +343,18 @@ class TestBayesianGridPredictor:
         assert pred.min() >= 0.0
 
     def test_calibrated_priors(self):
-        """Calibrated priors should override default priors."""
-        grid = _make_grid(OCEAN)
-        # Calibrated priors use tuple key: (terrain, dist_bucket, adj_forests, is_coastal)
+        """Calibrated priors should override default priors for dynamic cells."""
+        # Use PLAINS grid (dynamic cell) — ocean/mountain are hardcoded static
+        grid = _make_grid(PLAINS)
         ctx = compute_cell_context(grid, 5, 5)
-        bucket = (int(OCEAN), min(ctx['dist_to_nearest_settlement'], 10),
+        bucket = (int(PLAINS), min(ctx['dist_to_nearest_settlement'], 10),
                   ctx['adjacent_forests'], ctx['is_coastal'])
-        custom = {bucket: [10.0, 5.0, 5.0, 5.0, 5.0, 5.0]}
+        # Custom prior: heavily favor class 4 (forest)
+        custom = {bucket: [1.0, 1.0, 1.0, 1.0, 10.0, 1.0]}
         predictor = BayesianGridPredictor(grid, calibrated_priors=custom)
 
-        # With custom prior, class 0 is less dominant than default (50)
         pred = predictor.cells[5][5].predict(floor=0.0)
-        assert pred[0] < 0.5  # 10/35 ~ 0.286, much less than default 50/50.05
+        assert pred[4] > pred[0]  # forest (class 4) should dominate
 
     def test_cell_confidence(self):
         """Confidence should increase with more evidence."""

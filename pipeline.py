@@ -36,6 +36,13 @@ from viewport_planner import (
     allocate_budget,
     identify_dynamic_cells,
 )
+from feature_predictor import (
+    load_cache,
+    extract_seeds,
+    build_feature_lookup,
+    build_terrain_baseline,
+    predict_feature_lookup,
+)
 from regime_predictor import (
     detect_regime_from_observations,
     select_regime_detection_viewports,
@@ -47,6 +54,7 @@ TOKEN = os.environ.get("AINM_TOKEN", "")
 BASE = "https://api.ainm.no"
 DETECTION_QUERIES = 5
 POOL_WEIGHT = 0.3
+PRIOR_STRENGTH = 30.0
 COVERAGE_FRACTION = 0.6
 MIN_FLOOR = 0.005
 MAX_FLOOR = 0.03
@@ -266,13 +274,21 @@ def solve():
     print(f"    Round: {round_id}")
     print(f"    Seeds: {n_seeds}, Budget: {queries_left} queries")
 
-    # ── Step 2: Load calibrated priors ────────────────────────────────────
-    print("\n[2] Loading calibrated priors...")
-    calibrated_priors = load_calibrated_priors()
-    if calibrated_priors is not None:
-        print(f"    Loaded {len(calibrated_priors)} calibrated prior buckets")
-    else:
-        print("    No calibrated priors found, using defaults")
+    # ── Step 2: Build feature-lookup priors from cached ground truth ─────
+    print("\n[2] Building feature-lookup priors...")
+    gt_cache_path = os.path.join("data", "ground_truth_cache.json")
+    feature_lookup = None
+    terrain_baseline = None
+    if os.path.exists(gt_cache_path):
+        cache = load_cache(gt_cache_path)
+        all_seeds = extract_seeds(cache)
+        if all_seeds:
+            feature_lookup = build_feature_lookup(all_seeds)
+            terrain_baseline = build_terrain_baseline(all_seeds)
+            print(f"    Built lookup from {len(all_seeds)} cached seeds "
+                  f"({len(feature_lookup)} feature buckets)")
+    if feature_lookup is None:
+        print("    No cached ground truth — using domain-knowledge priors only")
 
     # ── Step 3: Regime detection on seed 0 ────────────────────────────────
     print(f"\n[3] Regime detection ({DETECTION_QUERIES} queries on seed 0)...")
@@ -304,11 +320,20 @@ def solve():
                 print(f"      {k}: {v:.3f}")
 
     # ── Step 4: Build BayesianGridPredictor per seed ──────────────────────
-    print(f"\n[4] Building Bayesian predictors for {n_seeds} seeds...")
+    print(f"\n[4] Building Bayesian predictors for {n_seeds} seeds "
+          f"(prior_strength={PRIOR_STRENGTH})...")
     predictors = []
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
-        predictor = BayesianGridPredictor(grid, calibrated_priors=calibrated_priors)
+        # Use feature-lookup predictions as Dirichlet prior if available
+        prior_pred = None
+        if feature_lookup is not None:
+            prior_pred = predict_feature_lookup(grid, feature_lookup, terrain_baseline)
+        predictor = BayesianGridPredictor(
+            grid,
+            prior_predictions=prior_pred,
+            prior_strength=PRIOR_STRENGTH,
+        )
         predictors.append(predictor)
 
     # ── Step 5: Feed regime detection obs into seed 0's predictor ─────────
@@ -456,16 +481,19 @@ if __name__ == "__main__":
                         help=f"Cross-seed pooling weight (default: {POOL_WEIGHT})")
     parser.add_argument("--coverage-fraction", type=float, default=COVERAGE_FRACTION,
                         help=f"Fraction of budget for coverage phase (default: {COVERAGE_FRACTION})")
+    parser.add_argument("--prior-strength", type=float, default=PRIOR_STRENGTH,
+                        help=f"Dirichlet prior concentration (default: {PRIOR_STRENGTH})")
     args = parser.parse_args()
 
     if args.dry_run:
         print("DRY RUN — showing configuration only")
         print(f"  Pool weight: {args.pool_weight}")
+        print(f"  Prior strength: {args.prior_strength}")
         print(f"  Coverage fraction: {args.coverage_fraction}")
         print(f"  Floor range: [{MIN_FLOOR}, {MAX_FLOOR}]")
         print(f"  Detection queries: {DETECTION_QUERIES}")
-        print(f"  Calibrated priors: {CALIBRATED_PRIORS_FILE}")
     else:
         POOL_WEIGHT = args.pool_weight
         COVERAGE_FRACTION = args.coverage_fraction
+        PRIOR_STRENGTH = args.prior_strength
         solve()

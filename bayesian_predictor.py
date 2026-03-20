@@ -255,43 +255,75 @@ class BayesianGridPredictor:
     Supports observation (viewport updates) and prediction with adaptive floors.
     """
 
-    def __init__(self, initial_grid, calibrated_priors=None):
+    def __init__(self, initial_grid, calibrated_priors=None,
+                 prior_predictions=None, prior_strength=5.0):
         """Initialise from the initial (visible) grid.
 
         Args:
             initial_grid: 2-D list or array, shape (H, W), raw terrain codes.
             calibrated_priors: optional dict mapping (terrain, context_key) -> alpha.
                                If None, uses get_prior_alpha.
+            prior_predictions: optional (H, W, 6) array of probability predictions
+                               (e.g. from feature_predictor.predict_feature_lookup).
+                               Converted to Dirichlet alphas: pred * prior_strength + eps.
+                               Takes precedence over calibrated_priors and defaults.
+            prior_strength: total Dirichlet concentration when using prior_predictions.
+                           Higher = trust the prior more vs observations.
+                           Static cells (ocean/mountain) always get strength 50.
         """
         self.grid = initial_grid
         self.h = len(initial_grid)
         self.w = len(initial_grid[0]) if self.h > 0 else 0
         self.calibrated_priors = calibrated_priors
+        self.prior_predictions = np.asarray(prior_predictions) if prior_predictions is not None else None
+        self.prior_strength = prior_strength
 
         self.cells = [[None] * self.w for _ in range(self.h)]
         for y in range(self.h):
             for x in range(self.w):
                 terrain = initial_grid[y][x]
-                ctx = compute_cell_context(initial_grid, x, y)
-                alpha = self._get_prior(terrain, ctx)
+                alpha = self._get_prior_for_cell(y, x, terrain)
                 self.cells[y][x] = DirichletCell(alpha)
 
-    def _get_prior(self, terrain: int, context: dict) -> np.ndarray:
-        """Get prior alpha, using calibrated_priors if available.
+    def _get_prior_for_cell(self, y: int, x: int, terrain: int) -> np.ndarray:
+        """Get Dirichlet prior alpha for cell (y, x).
 
-        Calibrated priors are keyed by (terrain, dist_bucket, adj_forests, is_coastal)
-        to match the bucket structure from calibrate_priors_from_ground_truth.
+        Priority order:
+        1. prior_predictions (H,W,6) array — converted to alpha
+        2. calibrated_priors dict — looked up by context bucket
+        3. get_prior_alpha() — hand-coded domain-knowledge defaults
+
+        Static cells (ocean/mountain) always get strong priors (alpha_0=50)
+        regardless of source, since they never change.
         """
+        # Static cells — always use strong fixed priors
+        if terrain == OCEAN:
+            return np.array([50.0, 0.01, 0.01, 0.01, 0.01, 0.01])
+        if terrain == MOUNTAIN:
+            return np.array([0.01, 0.01, 0.01, 0.01, 0.01, 50.0])
+
+        # Source 1: prior_predictions array (e.g. from feature lookup)
+        if self.prior_predictions is not None:
+            pred = self.prior_predictions[y, x]
+            # Convert probability prediction to Dirichlet alpha
+            alpha = pred * self.prior_strength + 0.01
+            return alpha
+
+        # Source 2: calibrated_priors dict
         if self.calibrated_priors is not None:
+            ctx = compute_cell_context(self.grid, x, y)
             bucket = (
                 int(terrain),
-                min(context.get('dist_to_nearest_settlement', 100), 10),
-                context.get('adjacent_forests', 0),
-                context.get('is_coastal', False),
+                min(ctx.get('dist_to_nearest_settlement', 100), 10),
+                ctx.get('adjacent_forests', 0),
+                ctx.get('is_coastal', False),
             )
             if bucket in self.calibrated_priors:
                 return np.array(self.calibrated_priors[bucket], dtype=np.float64)
-        return get_prior_alpha(terrain, context)
+
+        # Source 3: hand-coded defaults
+        ctx = compute_cell_context(self.grid, x, y)
+        return get_prior_alpha(terrain, ctx)
 
     def observe(self, vp_x: int, vp_y: int, vp_w: int, vp_h: int,
                 grid_observation) -> None:
