@@ -79,10 +79,10 @@ def api_simulate(round_id, seed_index, vx, vy, vw=15, vh=15):
 
 
 def api_submit(round_id, seed_index, prediction):
-    save_dir = os.path.join("predictions", round_id)
+    save_dir = os.path.join("data", "runs", round_id)
     os.makedirs(save_dir, exist_ok=True)
     np.save(os.path.join(save_dir, f"seed_{seed_index}.npy"), prediction)
-    print(f"    Saved to predictions/{round_id[:8]}/seed_{seed_index}.npy")
+    print(f"    Saved to data/runs/{round_id[:8]}/seed_{seed_index}.npy")
 
     for attempt in range(5):
         resp = session.post(f"{BASE}/astar-island/submit", json={

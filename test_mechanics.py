@@ -8,7 +8,7 @@ from fit_families import macro_to_params, compute_fingerprint_from_sim
 
 
 def main():
-    with open('ground_truth_cache.json') as f:
+    with open('data/ground_truth_cache.json') as f:
         cache = json.load(f)
     grid_raw = cache['rounds'][0]['seeds'][0]['initial_grid']
     if isinstance(grid_raw, dict):

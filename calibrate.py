@@ -8,7 +8,7 @@ import numpy as np
 
 from local_sim import monte_carlo, map_to_class, DEFAULT_PARAMS
 
-PARAMS_FILE               = "params.json"
+PARAMS_FILE               = "data/params.json"
 CALIBRATION_CONFIDENCE_MIN = -1.5   # log-likelihood threshold for fallback
 
 # Search ranges for random-search phase

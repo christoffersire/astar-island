@@ -29,7 +29,7 @@ TERRAIN_CODES = {OCEAN, PLAINS, EMPTY, SETTLEMENT, PORT, RUIN, FOREST, MOUNTAIN}
 _DIRS8 = [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]
 
 
-def load_cache(path="ground_truth_cache.json"):
+def load_cache(path="data/ground_truth_cache.json"):
     with open(path) as f:
         return json.load(f)
 

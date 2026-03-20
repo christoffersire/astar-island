@@ -40,7 +40,7 @@ def score_family_on_round(family_params, round_seeds, mc_runs=100):
 
 
 def main():
-    with open('ground_truth_cache.json') as f:
+    with open('data/ground_truth_cache.json') as f:
         cache = json.load(f)
     with open('family_bank.json') as f:
         bank = json.load(f)

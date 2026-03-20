@@ -6,7 +6,7 @@ import time
 import numpy as np
 from local_sim import monte_carlo, DEFAULT_PARAMS
 
-CACHE_FILE = "ground_truth_cache.json"
+CACHE_FILE = "data/ground_truth_cache.json"
 NUM_CLASSES = 6
 MIN_PROB = 0.01
 
@@ -205,9 +205,9 @@ def optimize(n_random=150, n_mutations=300, mc_runs_coarse=30, mc_runs_fine=80):
         print(f"  {name:30s} = {new:8.4f}  (was {old}){flag}")
 
     # Save best params
-    with open("optimized_params.json", "w") as f:
+    with open("data/optimized_params.json", "w") as f:
         json.dump({"params": best_params, "score": best_score}, f, indent=2)
-    print(f"\nSaved to optimized_params.json")
+    print(f"\nSaved to data/optimized_params.json")
 
     # Also print as Python dict for easy copy-paste into DEFAULT_PARAMS
     print(f"\n# Copy-paste into DEFAULT_PARAMS:")
