@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""
+Full round orchestrator for Astar Island competition.
+
+Ties together:
+  - bayesian_predictor.py — per-cell Dirichlet models
+  - viewport_planner.py — viewport placement
+  - regime_predictor.py — regime detection
+
+Key feature: cross-seed pooling — observations from one seed update other
+seeds' models at a configurable weight, effectively multiplying the
+observation budget.
+"""
+
+import json
+import os
+import time
+
+import numpy as np
+import requests
+
+from bayesian_predictor import (
+    BayesianGridPredictor,
+    TERRAIN_TO_CLASS,
+    NUM_CLASSES,
+    W,
+    H,
+    OCEAN,
+    MOUNTAIN,
+)
+from viewport_planner import (
+    compute_importance_map,
+    greedy_viewport_placement,
+    adaptive_viewport_placement,
+    allocate_budget,
+    identify_dynamic_cells,
+)
+from regime_predictor import (
+    detect_regime_from_observations,
+    select_regime_detection_viewports,
+)
+
+# ── Config ───────────────────────────────────────────────────────────────────
+
+TOKEN = os.environ.get("AINM_TOKEN", "")
+BASE = "https://api.ainm.no"
+DETECTION_QUERIES = 5
+POOL_WEIGHT = 0.3
+COVERAGE_FRACTION = 0.6
+MIN_FLOOR = 0.005
+MAX_FLOOR = 0.03
+CALIBRATED_PRIORS_FILE = "calibrated_priors.json"
+
+# ── Session ──────────────────────────────────────────────────────────────────
+
+session = requests.Session()
+session.headers["Authorization"] = f"Bearer {TOKEN}"
+
+
+# ── API helpers ──────────────────────────────────────────────────────────────
+
+def get_active_round():
+    """GET /astar-island/rounds, find status=='active'."""
+    resp = session.get(f"{BASE}/astar-island/rounds")
+    resp.raise_for_status()
+    for r in resp.json():
+        if r.get("status") == "active":
+            return r
+    raise RuntimeError("No active round")
+
+
+def get_round_detail(round_id):
+    """GET /astar-island/rounds/{round_id}."""
+    resp = session.get(f"{BASE}/astar-island/rounds/{round_id}")
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_budget():
+    """GET /astar-island/budget."""
+    resp = session.get(f"{BASE}/astar-island/budget")
+    resp.raise_for_status()
+    return resp.json()
+
+
+def api_simulate(round_id, seed_index, vx, vy, vw=15, vh=15):
+    """POST /astar-island/simulate with retry on 429."""
+    for attempt in range(5):
+        resp = session.post(f"{BASE}/astar-island/simulate", json={
+            "round_id": round_id, "seed_index": seed_index,
+            "viewport_x": vx, "viewport_y": vy,
+            "viewport_w": vw, "viewport_h": vh,
+        })
+        if resp.status_code == 429:
+            time.sleep(2 ** attempt)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    resp.raise_for_status()
+
+
+def api_submit(round_id, seed_index, prediction):
+    """Save .npy + POST /astar-island/submit with retry on 429."""
+    save_dir = os.path.join("predictions", round_id)
+    os.makedirs(save_dir, exist_ok=True)
+    np.save(os.path.join(save_dir, f"seed_{seed_index}.npy"), prediction)
+    print(f"    Saved to predictions/{round_id[:8]}/seed_{seed_index}.npy")
+
+    for attempt in range(5):
+        resp = session.post(f"{BASE}/astar-island/submit", json={
+            "round_id": round_id, "seed_index": seed_index,
+            "prediction": prediction.tolist(),
+        })
+        if resp.status_code == 429:
+            time.sleep(2 ** attempt)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    resp.raise_for_status()
+
+
+# ── Cross-seed pooling ───────────────────────────────────────────────────────
+
+def apply_cross_seed_pooling(predictor, shared_counts, seed_index,
+                             own_counts, pool_weight=POOL_WEIGHT):
+    """Transfer observations from other seeds into this predictor.
+
+    Args:
+        predictor: BayesianGridPredictor for the target seed.
+        shared_counts: np.ndarray (H, W, NUM_CLASSES) — sum of all seeds' counts.
+        seed_index: int — index of the target seed (to exclude own counts).
+        own_counts: np.ndarray (H, W, NUM_CLASSES) — this seed's own counts.
+        pool_weight: float — weight applied to other seeds' counts.
+    """
+    if pool_weight <= 0:
+        return
+
+    other_counts = shared_counts - own_counts
+
+    for y in range(predictor.h):
+        for x in range(predictor.w):
+            cell_other = other_counts[y, x]
+            if cell_other.sum() > 0:
+                predictor.cells[y][x].update_batch(cell_other * pool_weight)
+
+
+# ── Calibrated priors I/O ────────────────────────────────────────────────────
+
+def load_calibrated_priors():
+    """Load calibrated priors from CALIBRATED_PRIORS_FILE.
+
+    Keys are tuples stored as JSON strings, values are alpha arrays.
+    Returns dict or None if file not found.
+    """
+    if not os.path.exists(CALIBRATED_PRIORS_FILE):
+        return None
+    with open(CALIBRATED_PRIORS_FILE, "r") as f:
+        raw = json.load(f)
+    priors = {}
+    for key_str, alpha in raw.items():
+        key = tuple(json.loads(key_str))
+        priors[key] = alpha
+    return priors
+
+
+def save_calibrated_priors(priors):
+    """Save calibrated priors to CALIBRATED_PRIORS_FILE.
+
+    Args:
+        priors: dict mapping tuple keys to alpha arrays/lists.
+    """
+    serialisable = {}
+    for key, alpha in priors.items():
+        key_str = json.dumps(list(key))
+        if isinstance(alpha, np.ndarray):
+            alpha = alpha.tolist()
+        serialisable[key_str] = alpha
+    with open(CALIBRATED_PRIORS_FILE, "w") as f:
+        json.dump(serialisable, f, indent=2)
+
+
+# ── Main solver ──────────────────────────────────────────────────────────────
+
+def solve():
+    """Main pipeline orchestrator.
+
+    1. Fetch active round, initial states, budget
+    2. Load calibrated priors if available
+    3. Regime detection: 5 queries on seed 0
+    4. Build BayesianGridPredictor per seed (with calibrated_priors)
+    5. Feed regime detection observations into seed 0's predictor
+    6. Allocate remaining budget across seeds
+    7. Track shared_counts and per_seed_counts for cross-seed pooling
+    8. Two-phase queries per seed
+    9. Cross-seed pooling for all seeds
+    10. Generate predictions and submit
+    """
+    print("=" * 60)
+    print("ASTAR ISLAND PIPELINE")
+    print("  bayesian predictor + viewport planner + regime detection")
+    print("=" * 60)
+
+    # ── Step 1: Fetch round info ──────────────────────────────────────────
+    print("\n[1] Fetching active round...")
+    round_info = get_active_round()
+    round_id = round_info["id"]
+    detail = get_round_detail(round_id)
+    initial_states = detail["initial_states"]
+    budget = get_budget()
+    queries_left = budget["queries_max"] - budget["queries_used"]
+    n_seeds = len(initial_states)
+
+    print(f"    Round: {round_id}")
+    print(f"    Seeds: {n_seeds}, Budget: {queries_left} queries")
+
+    # ── Step 2: Load calibrated priors ────────────────────────────────────
+    print("\n[2] Loading calibrated priors...")
+    calibrated_priors = load_calibrated_priors()
+    if calibrated_priors is not None:
+        print(f"    Loaded {len(calibrated_priors)} calibrated prior buckets")
+    else:
+        print("    No calibrated priors found, using defaults")
+
+    # ── Step 3: Regime detection on seed 0 ────────────────────────────────
+    print(f"\n[3] Regime detection ({DETECTION_QUERIES} queries on seed 0)...")
+    seed0_grid = initial_states[0]["grid"]
+    viewports = select_regime_detection_viewports(
+        seed0_grid, n_viewports=DETECTION_QUERIES
+    )
+
+    detection_obs = []
+    for vx, vy, vw, vh in viewports[:DETECTION_QUERIES]:
+        vw = min(vw, W - vx)
+        vh = min(vh, H - vy)
+        print(f"    Query: ({vx},{vy}) {vw}x{vh}")
+        result = api_simulate(round_id, 0, vx, vy, vw, vh)
+        detection_obs.append({
+            "vx": vx, "vy": vy, "vw": vw, "vh": vh,
+            "grid": result["grid"],
+        })
+        queries_left -= 1
+        time.sleep(0.25)
+
+    regime, confidence, stats = detect_regime_from_observations(
+        detection_obs, seed0_grid
+    )
+    print(f"    Regime: {regime} (confidence={confidence:.2f})")
+    if stats:
+        for k, v in stats.items():
+            if isinstance(v, float):
+                print(f"      {k}: {v:.3f}")
+
+    # ── Step 4: Build BayesianGridPredictor per seed ──────────────────────
+    print(f"\n[4] Building Bayesian predictors for {n_seeds} seeds...")
+    predictors = []
+    for seed_idx in range(n_seeds):
+        grid = initial_states[seed_idx]["grid"]
+        predictor = BayesianGridPredictor(grid, calibrated_priors=calibrated_priors)
+        predictors.append(predictor)
+
+    # ── Step 5: Feed regime detection obs into seed 0's predictor ─────────
+    print("\n[5] Feeding regime detection observations into seed 0...")
+    for obs in detection_obs:
+        predictors[0].observe(obs["vx"], obs["vy"], obs["vw"], obs["vh"],
+                              obs["grid"])
+
+    # ── Step 6: Allocate remaining budget across seeds ────────────────────
+    print(f"\n[6] Allocating {queries_left} remaining queries across {n_seeds} seeds...")
+    grids = [initial_states[i]["grid"] for i in range(n_seeds)]
+    seed_budgets = allocate_budget(grids, total_budget=queries_left)
+    print(f"    Budgets: {seed_budgets}")
+
+    # ── Step 7: Initialise shared and per-seed counts ─────────────────────
+    grid_h = predictors[0].h
+    grid_w = predictors[0].w
+    shared_counts = np.zeros((grid_h, grid_w, NUM_CLASSES), dtype=np.float64)
+    per_seed_counts = [
+        np.zeros((grid_h, grid_w, NUM_CLASSES), dtype=np.float64)
+        for _ in range(n_seeds)
+    ]
+
+    # Add regime detection observations to seed 0's counts
+    for obs in detection_obs:
+        vx, vy = obs["vx"], obs["vy"]
+        obs_grid = obs["grid"]
+        for oy in range(len(obs_grid)):
+            for ox in range(len(obs_grid[0])):
+                gy = vy + oy
+                gx = vx + ox
+                if 0 <= gy < grid_h and 0 <= gx < grid_w:
+                    raw_terrain = obs_grid[oy][ox]
+                    cls = TERRAIN_TO_CLASS.get(raw_terrain, 0)
+                    shared_counts[gy, gx, cls] += 1.0
+                    per_seed_counts[0][gy, gx, cls] += 1.0
+
+    # ── Step 8: Two-phase queries per seed ────────────────────────────────
+    print(f"\n[7] Running two-phase queries per seed...")
+
+    for seed_idx in range(n_seeds):
+        seed_budget = seed_budgets[seed_idx]
+        if seed_budget <= 0:
+            print(f"  [Seed {seed_idx}] No budget, skipping queries")
+            continue
+
+        grid = initial_states[seed_idx]["grid"]
+        predictor = predictors[seed_idx]
+
+        # Phase 1: Coverage viewports
+        n_coverage = max(1, int(seed_budget * COVERAGE_FRACTION))
+        n_adaptive = seed_budget - n_coverage
+
+        print(f"  [Seed {seed_idx}] Budget: {seed_budget} "
+              f"(coverage={n_coverage}, adaptive={n_adaptive})")
+
+        # Phase 1: greedy placement on importance map
+        imp_map = compute_importance_map(grid)
+        coverage_vps = greedy_viewport_placement(imp_map, num_viewports=n_coverage)
+
+        for vp in coverage_vps:
+            vx, vy, vw, vh = vp['x'], vp['y'], vp['w'], vp['h']
+            vw = min(vw, W - vx)
+            vh = min(vh, H - vy)
+            result = api_simulate(round_id, seed_idx, vx, vy, vw, vh)
+            predictor.observe(vx, vy, vw, vh, result["grid"])
+
+            # Update counts
+            for oy in range(len(result["grid"])):
+                for ox in range(len(result["grid"][0])):
+                    gy = vy + oy
+                    gx = vx + ox
+                    if 0 <= gy < grid_h and 0 <= gx < grid_w:
+                        raw_terrain = result["grid"][oy][ox]
+                        cls = TERRAIN_TO_CLASS.get(raw_terrain, 0)
+                        shared_counts[gy, gx, cls] += 1.0
+                        per_seed_counts[seed_idx][gy, gx, cls] += 1.0
+
+            queries_left -= 1
+            time.sleep(0.25)
+
+        # Phase 2: adaptive placement on uncertainty * dynamic mask
+        if n_adaptive > 0:
+            unc_map = predictor.get_uncertainty_map()
+            dyn_mask = identify_dynamic_cells(grid).astype(np.float64)
+            adaptive_map = unc_map * dyn_mask
+
+            adaptive_vps = adaptive_viewport_placement(
+                adaptive_map, num_viewports=n_adaptive
+            )
+
+            for vp in adaptive_vps:
+                vx, vy, vw, vh = vp['x'], vp['y'], vp['w'], vp['h']
+                vw = min(vw, W - vx)
+                vh = min(vh, H - vy)
+                result = api_simulate(round_id, seed_idx, vx, vy, vw, vh)
+                predictor.observe(vx, vy, vw, vh, result["grid"])
+
+                # Update counts
+                for oy in range(len(result["grid"])):
+                    for ox in range(len(result["grid"][0])):
+                        gy = vy + oy
+                        gx = vx + ox
+                        if 0 <= gy < grid_h and 0 <= gx < grid_w:
+                            raw_terrain = result["grid"][oy][ox]
+                            cls = TERRAIN_TO_CLASS.get(raw_terrain, 0)
+                            shared_counts[gy, gx, cls] += 1.0
+                            per_seed_counts[seed_idx][gy, gx, cls] += 1.0
+
+                queries_left -= 1
+                time.sleep(0.25)
+
+    # ── Step 9: Cross-seed pooling ────────────────────────────────────────
+    print(f"\n[8] Cross-seed pooling (weight={POOL_WEIGHT})...")
+    for seed_idx in range(n_seeds):
+        apply_cross_seed_pooling(
+            predictors[seed_idx], shared_counts, seed_idx,
+            per_seed_counts[seed_idx], pool_weight=POOL_WEIGHT,
+        )
+
+    # ── Step 10: Generate predictions and submit ──────────────────────────
+    print(f"\n[9] Generating predictions and submitting...")
+    for seed_idx in range(n_seeds):
+        prediction = predictors[seed_idx].predict_all_adaptive_floor(
+            MIN_FLOOR, MAX_FLOOR
+        )
+        print(f"  [Seed {seed_idx}] Submitting...")
+        result = api_submit(round_id, seed_idx, prediction)
+        print(f"    -> {result}")
+
+    # ── Done ──────────────────────────────────────────────────────────────
+    print(f"\n{'=' * 60}")
+    print(f"All {n_seeds} seeds submitted!")
+    print(f"Queries used: {budget['queries_max'] - queries_left}/{budget['queries_max']}")
+    print(f"Strategy: Bayesian + {regime} regime + cross-seed pooling")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    solve()
