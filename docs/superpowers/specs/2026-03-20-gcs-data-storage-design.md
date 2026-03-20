@@ -1,7 +1,7 @@
 # GCS Data Storage for Astar Island
 
 **Date:** 2026-03-20
-**Status:** Approved
+**Status:** Draft
 
 ## Problem
 
@@ -13,11 +13,13 @@ A single GCS bucket with structured prefixes, object metadata, and a Python modu
 
 ## Bucket
 
-**Name:** Configurable via `GCS_BUCKET` env var. Default: `astar-island-data`. Falls back to `{project_id}-astar-island-data` if taken.
+**Name:** Configurable via `GCS_BUCKET` env var. Default: `astar-island-data`. Only `gcp/setup_gcs.sh` creates the bucket — `gcs_data.py` never creates buckets.
 
 **Location:** `europe-north1` (same region as CPU VM).
 
 **Versioning:** Enabled. Protects config files from accidental overwrites.
+
+**Lifecycle rule:** Delete non-current object versions after 30 days to control storage costs.
 
 ### Prefix structure
 
@@ -32,6 +34,26 @@ configs/family_bank.json
 autoresearch/results.json
 ```
 
+### Local-to-GCS path mapping
+
+Config files live at the project root locally but under `configs/` in GCS. The mapping is:
+
+| GCS path | Local path |
+|----------|------------|
+| `replays/...` | `data/replays/...` |
+| `ground_truth/ground_truth_cache.json` | `data/ground_truth_cache.json` |
+| `runs/{round_id}/seed_{n}.npy` | `data/runs/{round_id}/seed_{n}.npy` |
+| `configs/optimized_params_v2.json` | `./optimized_params_v2.json` (project root) |
+| `configs/calibrated_priors.json` | `./calibrated_priors.json` (project root) |
+| `configs/family_bank.json` | `./family_bank.json` (project root) |
+| `autoresearch/results.json` | `./autoresearch/results.json` |
+
+Note: `sync_autoresearch` only syncs `results.json` (experiment outputs), not code files like `coordinator.py` or `experiment.py` which travel with `scp`. The file may not exist until the first autoresearch run.
+
+Note: `optimized_params_v2.json` may also exist under `data/` as a stale copy. The canonical location is the project root.
+
+This mapping is defined once in `gcs_data.py` as a constant and used by all sync functions.
+
 ### Object metadata (on replay files)
 
 | Key           | Value                  |
@@ -41,10 +63,6 @@ autoresearch/results.json
 | `sim_seed`    | Simulation seed        |
 | `uploaded_by` | Machine/user identifier|
 | `uploaded_at` | ISO 8601 timestamp     |
-
-### Local mirror
-
-The local `data/` directory mirrors the bucket structure. Small config files also remain in git. Heavy replay data is gitignored and bucket-only.
 
 ## Python module: `gcs_data.py`
 
@@ -58,14 +76,25 @@ download_file(gcs_path, local_path)
 upload_replays(round_id, seed_index=None)
 download_replays(round_id, seed_index=None)
 list_replays(round_id=None, seed_index=None)
-sync_configs()
-sync_all(direction="push" | "pull")
+sync_configs(direction)       # direction: "push" or "pull"
+sync_runs(direction)          # direction: "push" or "pull"
+sync_autoresearch(direction)  # direction: "push" or "pull"
+sync_all(direction)           # direction: "push" or "pull"
 ```
 
 - `upload_replays` / `download_replays` — operate on all replays for a round, or a specific seed. `upload_replays` automatically sets metadata from the file content.
 - `list_replays` — returns available replays filtered by round/seed. Reads metadata.
-- `sync_configs` — pushes or pulls all config files (`optimized_params_v2.json`, `calibrated_priors.json`, `family_bank.json`).
-- `sync_all` — full bidirectional sync of all data categories.
+- `sync_configs` — pushes or pulls config files. Skips files that don't exist locally (e.g., `calibrated_priors.json` before first calibration run).
+- `sync_runs` — pushes or pulls prediction outputs.
+- `sync_autoresearch` — pushes or pulls autoresearch results.
+- `sync_all` — syncs all data categories in sequence.
+
+### Error handling
+
+- Uses resumable uploads for files > 5 MB (GCS SDK default).
+- Retries transient errors (5xx, connection reset) up to 3 times with exponential backoff.
+- On partial failure during batch operations (e.g., `sync_all`), logs failures and continues with remaining files. Returns a summary of successes/failures.
+- Skips missing local files on push without erroring (warns to stderr).
 
 ### CLI layer (for manual use and VM scripts)
 
@@ -73,8 +102,14 @@ sync_all(direction="push" | "pull")
 python gcs_data.py push replays                    # push all replays
 python gcs_data.py push replays --round <id>       # push one round
 python gcs_data.py pull replays --round <id>       # pull one round
-python gcs_data.py pull all                        # pull everything
+python gcs_data.py push runs                       # push prediction outputs
+python gcs_data.py pull runs                       # pull prediction outputs
+python gcs_data.py push autoresearch               # push autoresearch results
+python gcs_data.py pull autoresearch               # pull autoresearch results
 python gcs_data.py push configs                    # push config files
+python gcs_data.py pull configs                    # pull config files
+python gcs_data.py push all                        # push everything
+python gcs_data.py pull all                        # pull everything
 python gcs_data.py list replays                    # list available replays
 python gcs_data.py list replays --round <id>       # list replays for a round
 ```
@@ -106,22 +141,25 @@ Opt-in only. No upload without the flag.
 
 ### `gcp/deploy_and_run_tracks.sh`
 
-Replace `gcloud compute scp` data transfers with:
+The existing `gcloud compute scp` remains for **code deployment** (Python scripts, shell scripts). Add `data` and `autoresearch` to the `scp` exclude list to avoid redundant multi-GB uploads. Add GCS data sync commands alongside it:
 
 ```bash
+# After code is deployed via scp, pull data from GCS:
 python gcs_data.py pull all
 ```
 
-at VM startup. Results pushed back after completion with:
+After track execution completes, push results back:
 
 ```bash
 python gcs_data.py push runs
 python gcs_data.py push configs
 ```
 
+Also update the deploy script's `pip install` to use `pip install -r requirements_tracks.txt` instead of the hardcoded package list, so `google-cloud-storage` is installed automatically.
+
 ### No changes to pipeline or predictors
 
-`pipeline.py`, `bayesian_predictor.py`, `markov_predictor.py`, etc. continue reading from local `data/`. The bucket is a sync layer, not a runtime dependency.
+`pipeline.py`, `bayesian_predictor.py`, `markov_predictor.py`, etc. continue reading from local `data/` and project root. The bucket is a sync layer, not a runtime dependency.
 
 ## GCS setup script: `gcp/setup_gcs.sh`
 
@@ -129,8 +167,9 @@ Handles one-time infrastructure setup:
 
 1. Creates the bucket in `europe-north1`
 2. Enables object versioning
-3. Grants the default compute service account `roles/storage.admin`
-4. Accepts teammate email arguments to grant `roles/storage.objectUser`
+3. Sets lifecycle rule: delete non-current versions after 30 days
+4. Grants the default compute service account `roles/storage.objectAdmin` on the specific bucket
+5. Accepts teammate email arguments to grant `roles/storage.objectUser` on the specific bucket
 
 Usage:
 
@@ -143,7 +182,7 @@ bash gcp/setup_gcs.sh [teammate1@gmail.com teammate2@gmail.com ...]
 - **Replays:** No conflicts. Sim seeds are unique, files are append-only.
 - **Distributions:** Deterministic given the same replays. Safe to overwrite.
 - **Runs:** Per-round, written once per submission.
-- **Configs:** Object versioning protects against accidental overwrites. Last write wins, but previous versions are recoverable.
+- **Configs:** Object versioning protects against accidental overwrites. Last write wins, but previous versions are recoverable via `gsutil ls -la` + `gsutil cp`.
 
 ## Documentation
 
@@ -163,4 +202,4 @@ bash gcp/setup_gcs.sh [teammate1@gmail.com teammate2@gmail.com ...]
 | `docs/gcs-data.md` | Create — user documentation |
 | `requirements_tracks.txt` | Modify — add `google-cloud-storage` |
 | `fetch_replays.py` | Modify — add `--upload` flag |
-| `gcp/deploy_and_run_tracks.sh` | Modify — replace `scp` with GCS pull/push |
+| `gcp/deploy_and_run_tracks.sh` | Modify — add `data,autoresearch` to `scp` exclude list, add GCS pull/push alongside existing `scp`, switch to `pip install -r requirements_tracks.txt` |
