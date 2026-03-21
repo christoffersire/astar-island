@@ -169,7 +169,8 @@ def _compute_cell_entropy(pred):
 # ── Scenario generation ─────────────────────────────────────────────────────
 
 def generate_all_scenarios(initial_grid, replay_library,
-                            include_v3=True, include_markov=True):
+                            include_v3=True, include_markov=True,
+                            train_seeds=None):
     """Generate all scenarios for a given initial grid.
 
     Args:
@@ -177,6 +178,7 @@ def generate_all_scenarios(initial_grid, replay_library,
         replay_library: output of build_replay_scenario_library()
         include_v3: include v3 feature lookup scenarios (survival/collapse/mixed)
         include_markov: include Markov transition matrix scenario
+        train_seeds: list of training seed dicts (for v3 scenarios, avoids data leak)
 
     Returns: list of Scenario objects
     """
@@ -197,7 +199,7 @@ def generate_all_scenarios(initial_grid, replay_library,
 
     # 2. v3 feature lookup scenarios (from feature_predictor.py)
     if include_v3:
-        scenarios.extend(_build_v3_scenarios(grid))
+        scenarios.extend(_build_v3_scenarios(grid, train_seeds=train_seeds))
 
     # 3. Markov transition matrix scenario
     if include_markov:
@@ -208,8 +210,14 @@ def generate_all_scenarios(initial_grid, replay_library,
     return scenarios
 
 
-def _build_v3_scenarios(grid):
-    """Build v3 regime-specific feature lookup scenarios."""
+def _build_v3_scenarios(grid, train_seeds=None):
+    """Build v3 regime-specific feature lookup scenarios.
+
+    Args:
+        grid: initial grid array
+        train_seeds: if provided, use only these seeds (no data leak).
+                     If None, falls back to loading all data from cache.
+    """
     try:
         from feature_predictor import (
             load_cache, extract_seeds, build_feature_lookup,
@@ -219,12 +227,15 @@ def _build_v3_scenarios(grid):
     except ImportError:
         return []
 
-    try:
-        cache = load_cache()
-    except FileNotFoundError:
-        return []
+    if train_seeds is not None:
+        seeds = train_seeds
+    else:
+        try:
+            cache = load_cache()
+        except FileNotFoundError:
+            return []
+        seeds = extract_seeds(cache)
 
-    seeds = extract_seeds(cache)
     if not seeds:
         return []
 

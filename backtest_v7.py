@@ -53,6 +53,7 @@ def run_v7(seed, train_seeds, replay_library_train, n_queries, rng):
     scenarios = generate_all_scenarios(
         grid, replay_library_train,
         include_v3=True, include_markov=False,  # skip markov for speed
+        train_seeds=train_seeds,
     )
 
     if not scenarios:

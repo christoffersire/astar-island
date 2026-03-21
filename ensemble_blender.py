@@ -14,19 +14,60 @@ def blend_scenarios(scenarios, weights):
     return np.tensordot(weights, preds, axes=([0], [0]))
 
 
-def apply_observations(prediction, observations):
+def apply_observations(prediction, observations, initial_grid=None):
+    """Bayesian update of predictions using viewport observations.
+
+    Each observation is a single stochastic sample from the ground truth
+    distribution — NOT a deterministic reveal. We treat the ensemble
+    prediction as a Dirichlet prior and accumulate observation counts as
+    evidence, then compute the posterior mean.
+
+    For static cells (ocean/mountain) the observation is deterministic,
+    so we keep one-hot there.
+    """
     pred = prediction.copy()
+    h, w = pred.shape[:2]
+    grid = np.asarray(initial_grid) if initial_grid is not None else None
+
+    # Accumulate observation counts per cell
+    obs_counts = np.zeros((h, w, NUM_CLASSES), dtype=np.float64)
+    obs_n = np.zeros((h, w), dtype=np.int32)
+
     for obs in observations:
         for dy in range(obs.vh):
             for dx in range(obs.vw):
                 y = obs.vy + dy
                 x = obs.vx + dx
-                h, w = pred.shape[:2]
                 if 0 <= y < h and 0 <= x < w:
                     c = TERRAIN_TO_CLASS.get(obs.grid[dy][dx], 0)
-                    one_hot = np.zeros(NUM_CLASSES)
-                    one_hot[c] = 1.0
-                    pred[y, x] = one_hot
+                    obs_counts[y, x, c] += 1.0
+                    obs_n[y, x] += 1
+
+    # Bayesian update: treat prediction as Dirichlet prior with
+    # effective concentration proportional to its confidence.
+    # prior_strength controls how many observations it takes to
+    # override the ensemble prediction.
+    prior_strength = 3.0  # equivalent pseudo-count for the prior
+
+    observed = obs_n > 0
+    for y in range(h):
+        for x in range(w):
+            if not observed[y, x]:
+                continue
+
+            # Static cells: keep one-hot (observation is deterministic)
+            if grid is not None and not is_dynamic(int(grid[y, x])):
+                c = int(np.argmax(obs_counts[y, x]))
+                pred[y, x] = 0.0
+                pred[y, x, c] = 1.0
+                continue
+
+            # Dirichlet posterior: alpha = prior_strength * pred + counts
+            alpha = prior_strength * pred[y, x] + obs_counts[y, x]
+            alpha_sum = alpha.sum()
+            if alpha_sum > 0:
+                pred[y, x] = alpha / alpha_sum
+
     return pred
 
 
@@ -69,7 +110,7 @@ def _enforce_floor(prediction):
 def blend_and_finalize(scenarios, weights, observations, initial_grid,
                         observed_stats=None):
     pred = blend_scenarios(scenarios, weights)
-    pred = apply_observations(pred, observations)
+    pred = apply_observations(pred, observations, initial_grid=initial_grid)
     if observed_stats:
         try:
             from regime_adjust import adjust_prior_to_regime
