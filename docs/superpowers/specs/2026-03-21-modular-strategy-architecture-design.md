@@ -171,6 +171,12 @@ def extract_context(initial_grid: np.ndarray, x: int, y: int) -> tuple:
     """Cell context tuple for transition table lookup.
     Returns: (terrain_class, n_settlement_neighbors, n_forest_neighbors, is_coastal)"""
 
+def compute_cell_context(grid: np.ndarray, x: int, y: int) -> dict:
+    """Rich cell context dict for Bayesian predictor and viewport planning.
+    Returns dict with terrain_class, n_settlement, n_forest, is_coastal, etc.
+    Extracted from bayesian_predictor.py — lives here so components/viewport_planning.py
+    and components/bayesian_predictor.py can both import from core without cross-importing."""
+
 def is_dynamic(terrain_code: int) -> bool:
     """True if this terrain code can change (not ocean or mountain)."""
 ```
@@ -197,9 +203,10 @@ Each component is self-contained. No component imports another component. All im
 
 #### `components/feature_lookup.py`
 
-Extracted from `feature_predictor.py`. The context-based transition table system.
+Extracted from `feature_predictor.py` and `feature_predictor_v2.py`. The context-based transition table system. Includes both the original v1 functions and the v2 variants (used by v5 in `build_endpoint_prior`).
 
 ```python
+# v1 functions (from feature_predictor.py) — used by v3, v7
 def build_feature_lookup(seeds: list) -> dict:
     """Build context -> distribution lookup from training seeds."""
 
@@ -208,6 +215,26 @@ def build_terrain_baseline(seeds: list) -> dict:
 
 def predict_feature_lookup(grid, lookup: dict, baseline: dict) -> np.ndarray:
     """Apply feature lookup to produce (H, W, NUM_CLASSES) predictions."""
+
+# v2 functions (from feature_predictor_v2.py) — used by v5
+# NOTE: predict_feature_lookup_v2 internally calls extract_cell_features (a v1 helper).
+# In the source, this is imported from feature_predictor.py. After the restructure,
+# it must call the v1 function already present in this same file — no external import.
+def build_feature_lookup_v2(seeds: list) -> dict:
+    """Build v2 context -> distribution lookup with extended features."""
+
+def predict_feature_lookup_v2(grid, lookup: dict, baseline: dict) -> np.ndarray:
+    """Apply v2 feature lookup with extended context."""
+
+# Shared helpers
+def load_cache(path: str = "data/ground_truth/cache.json") -> dict:
+    """Load ground truth cache."""
+
+def extract_seeds(cache: dict) -> list:
+    """Flatten cache into list of seed dicts with initial_grid, ground_truth, round_id."""
+
+def normalize_pred(pred: np.ndarray) -> np.ndarray:
+    """Floor + renormalize prediction array."""
 ```
 
 #### `components/bayesian_predictor.py`
@@ -229,8 +256,9 @@ def classify_round_regime(seeds: list) -> tuple[str, float]:
 def detect_regime_from_observations(obs: list, grid) -> tuple[str, float, dict]:
     """Detect regime from API viewport observations."""
 
-def select_regime_detection_viewports(grid, n_viewports: int) -> list:
-    """Choose viewports that maximize regime detection signal."""
+def select_regime_detection_viewports(grid, n_viewports: int) -> list[tuple[int, int, int, int]]:
+    """Choose viewports that maximize regime detection signal.
+    Returns list of (vx, vy, vw, vh) tuples."""
 
 class BetaRegimeEstimator:
     """Continuous Beta-Binomial regime estimation."""
@@ -248,6 +276,13 @@ def allocate_budget(n_seeds, total_budget, coverage_fraction) -> dict: ...
 ```
 
 #### `components/post_processing.py`
+
+Shared post-processing functions used across strategies. Extracted from:
+- `enforce_floor()`: from `ensemble_blender.py` `_enforce_floor()` — used by v7, also useful for v3/v5
+- `spatial_smooth()`: from `pipeline.py` Gaussian smoothing — used by v5
+- `normalize()`: floor + renormalize, used everywhere
+
+Note: `strategies/v7/ensemble_blender.py` retains v7-specific logic: `blend_scenarios()`, `apply_observations()`, `compute_observed_regime_stats()`, `blend_and_finalize()`. Only the generic `_enforce_floor()` function moves to `components/post_processing.py`. The v7 blender imports from `components.post_processing` for floor enforcement.
 
 ```python
 def enforce_floor(pred: np.ndarray, min_floor=0.005, max_floor=0.01) -> np.ndarray: ...
@@ -267,6 +302,22 @@ from core.types import MapAnalysis, PredictionResult
 class Strategy(ABC):
     name: str
     description: str
+
+    def __init__(self, cache_path: str = "data/ground_truth/cache.json",
+                 replay_dir: str = "data/replays",
+                 train_round_ids: list[str] | None = None):
+        """Initialize strategy with data paths.
+
+        Args:
+            cache_path: Path to ground truth cache JSON.
+            replay_dir: Path to replay data directory.
+            train_round_ids: If provided, restrict training to these rounds only.
+                             Used by backtest to exclude the held-out round.
+                             If None, use all available data.
+        """
+        self.cache_path = cache_path
+        self.replay_dir = replay_dir
+        self.train_round_ids = train_round_ids
 
     @abstractmethod
     def recommended_for(self, map_analysis: MapAnalysis) -> float:
@@ -293,6 +344,8 @@ class Strategy(ABC):
             PredictionResult with predictions and metadata
         """
 ```
+
+**Training data protocol:** Strategies load training data internally using `self.cache_path` and `self.replay_dir`. When `self.train_round_ids` is set (by the backtest framework), strategies filter to only those rounds. This avoids data leakage in leave-one-out evaluation. In live competition, `train_round_ids` is `None` and all data is used.
 
 #### `strategies/registry.py`
 
@@ -352,13 +405,16 @@ class BacktestResult:
     overall_mean: float
     worst_fold: float
 
-def backtest_strategy(strategy: Strategy,
+def backtest_strategy(strategy_cls: type[Strategy],
                       cache_path: str = "data/ground_truth/cache.json",
-                      n_folds: int | None = None) -> BacktestResult:
+                      replay_dir: str = "data/replays",
+                      n_folds: int | None = None,
+                      **strategy_kwargs) -> BacktestResult:
     """Leave-one-round-out backtest through the Strategy interface.
 
-    For each held-out round:
-    1. Train on remaining rounds (strategy gets training data via components)
+    Accepts a strategy CLASS, not an instance. For each held-out round:
+    1. Construct strategy with train_round_ids excluding the held-out round:
+       strategy = strategy_cls(cache_path, replay_dir, train_round_ids, **strategy_kwargs)
     2. Build mock query_fn that returns viewport slices from ground truth
     3. Call strategy.predict() with mock query_fn
     4. Score predictions against ground truth using competition metric
@@ -409,9 +465,9 @@ Where each new file's code comes from:
 |---|---|
 | `core/types.py` | `shared_types.py` + constants from `feature_predictor.py`, `bayesian_predictor.py`, `regime_predictor.py` |
 | `core/api.py` | API helpers from `solve_v2_r13.py`, `pipeline.py`, `pipeline_v7.py` |
-| `core/grid.py` | `shared_types.py` (`extract_context`, `is_dynamic`) + new `analyze_map()` |
+| `core/grid.py` | `shared_types.py` (`extract_context`, `is_dynamic`) + `bayesian_predictor.py` (`compute_cell_context`) + new `analyze_map()` |
 | `core/scoring.py` | `feature_predictor.py` (`weighted_kl_score`, `kl_divergence`, `entropy`) |
-| `components/feature_lookup.py` | `feature_predictor.py` (lookup functions only) |
+| `components/feature_lookup.py` | `feature_predictor.py` + `feature_predictor_v2.py` (lookup functions, cache loading, seed extraction) |
 | `components/bayesian_predictor.py` | `bayesian_predictor.py` (cleaned imports) |
 | `components/markov_predictor.py` | `markov_predictor.py` (cleaned imports) |
 | `components/regime_detection.py` | `regime_predictor.py` + `beta_regime.py` |
@@ -434,7 +490,7 @@ Where each new file's code comes from:
 
 ### Success Criteria
 
-1. **v3 backtest score matches**: `backtest_strategy(V3Strategy())` produces 79.5 mean (+-0.5)
+1. **v3 backtest score matches**: `backtest_strategy(V3Strategy)` produces 79.5 mean (+-0.5)
 2. **v7 backtest score matches**: Same for V7Strategy, ~79.5 mean
 3. **v5 backtest score matches**: Same for V5Strategy
 4. **Strategy discovery works**: `registry.list_strategies()` returns all three, `rank_strategies(map_analysis)` returns ordered recommendations
