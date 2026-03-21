@@ -56,12 +56,11 @@ DEFAULT_PARAMS = {
     "winter_severity_std":   0.2,
     # Environment
     "reclaim_prob":            0.02,   # forest reclaims adjacent plains/empty/ruin
-    "rebuild_prob":            0.08,   # settlement rebuilds adjacent ruin
+    "rebuild_prob":            0.48,   # settlement rebuilds adjacent ruin (calibrated from replay)
     "rebuild_food_threshold":  3.0,
     "port_restore_prob":       0.05,   # coastal ruin → new port
-    "ruin_decay_prob":         0.08,   # ruin reverts to plains per year
-    "collapse_to_plains_prob": 0.65,   # settlement → plains on collapse (calibrated from replay, n=1462)
-    "collapse_to_forest_prob": 0.30,   # settlement → forest on collapse (calibrated from replay, n=1462)
+    "ruin_decay_prob":         0.35,   # ruin reverts to plains per year (calibrated from replay)
+    # collapse always → RUIN immediately (measured from replay, n=17716 step transitions)
     "expansion_range":         2,      # how far settlements can expand
 }
 
@@ -358,17 +357,7 @@ def _collapse(s, settlements, grid, params=None, rng=None):
     # Determine what the cell becomes
     W = len(grid[0])
     H = len(grid)
-    collapse_to_plains_prob = params.get("collapse_to_plains_prob", 0.65)
-    collapse_to_forest_prob = params.get("collapse_to_forest_prob", 0.30)
-
-    roll = rng.random() if rng is not None else 0.5
-
-    if roll < collapse_to_forest_prob:
-        grid[s.y][s.x] = FOREST
-    elif roll < collapse_to_forest_prob + collapse_to_plains_prob:
-        grid[s.y][s.x] = PLAINS
-    else:
-        grid[s.y][s.x] = RUIN
+    grid[s.y][s.x] = RUIN
 
     # Disperse population to nearest friendly settlements
     if s.population > 0:
