@@ -4,6 +4,7 @@ from __future__ import annotations
 from core.types import MapAnalysis
 from strategies.base import Strategy
 from strategies.v3_regime import V3Strategy
+from strategies.v3_plus import V3PlusStrategy
 from strategies.v7 import V7Strategy
 
 
@@ -13,7 +14,7 @@ def _all_strategy_classes() -> list[type[Strategy]]:
     Attempts to load optional strategies (like V5) and falls back gracefully
     if they're not available.
     """
-    classes = [V3Strategy, V7Strategy]
+    classes = [V3Strategy, V3PlusStrategy, V7Strategy]
     try:
         from strategies.v5_bayesian import V5Strategy
         classes.append(V5Strategy)
@@ -37,6 +38,11 @@ def _all_strategy_classes() -> list[type[Strategy]]:
     try:
         from strategies.jax_neural import JaxNeuralStrategy
         classes.append(JaxNeuralStrategy)
+    except ImportError:
+        pass
+    try:
+        from strategies.v9_continuous import V9Strategy
+        classes.append(V9Strategy)
     except ImportError:
         pass
     return classes
