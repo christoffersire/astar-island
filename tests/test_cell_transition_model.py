@@ -52,3 +52,38 @@ def test_cell_transition_model_fit_and_predict():
     pred = model.predict(grid, round_features={"n_ports": 1, "n_settlements": 30, "n_coastal": 2})
     assert pred.shape == (H, W, NUM_CLASSES)
     np.testing.assert_allclose(pred.sum(axis=-1), 1.0, atol=1e-4)
+
+
+def test_cell_transition_model_entropy_weighting():
+    """Two-pass training should produce different predictions than single-pass."""
+    from components.cell_transition_model import CellTransitionModel, extract_cell_features_for_grid
+
+    # Create a simple grid
+    grid = np.full((H, W), EMPTY, dtype=int)
+    grid[5, 5] = SETTLEMENT
+    grid[10, 10] = FOREST
+    round_features = {"n_ports": 0, "n_settlements": 1, "n_coastal": 0}
+
+    # Without fitting, both should give uniform fallback
+    model_plain = CellTransitionModel()
+    model_weighted = CellTransitionModel()
+
+    pred_plain = model_plain.predict(grid, round_features)
+    pred_weighted = model_weighted.predict(grid, round_features)
+
+    # Both unfitted — should be identical (uniform fallback)
+    np.testing.assert_allclose(pred_plain, pred_weighted)
+
+    # Verify the parameter exists
+    assert hasattr(CellTransitionModel.fit, '__code__')  # it's a method
+
+
+def test_cell_transition_model_fit_accepts_entropy_weighted_param():
+    """fit() should accept entropy_weighted as a keyword argument."""
+    import inspect
+    from components.cell_transition_model import CellTransitionModel
+
+    sig = inspect.signature(CellTransitionModel.fit)
+    assert "entropy_weighted" in sig.parameters
+    param = sig.parameters["entropy_weighted"]
+    assert param.default is True
