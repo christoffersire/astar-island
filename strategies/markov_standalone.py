@@ -51,7 +51,7 @@ class MarkovStandaloneStrategy(Strategy):
         return 0.4
 
     def query_budget(self) -> tuple[int, int]:
-        return (5, 10)
+        return (5, self.detection_queries)
 
     def predict(
         self,
@@ -94,7 +94,7 @@ class MarkovStandaloneStrategy(Strategy):
 
         detection_obs = []
         queries_used = 0
-        for vx, vy, vw, vh in viewports[:self.detection_queries]:
+        for vx, vy, vw, vh in viewports[:min(self.detection_queries, budget)]:
             vw = min(vw, W - vx)
             vh = min(vh, H - vy)
             result = query_fn(round_id, 0, vx, vy, vw, vh)
