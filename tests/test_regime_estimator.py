@@ -156,3 +156,43 @@ def test_continuous_regime_estimator_refine():
     ]
     refined = estimator.refine_from_observations(estimate, obs, grid)
     assert refined.method == "observation_refined"
+
+
+# ── Full pipeline integration test ───────────────────────────────────────────
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not __import__("os").path.exists("data/ground_truth/cache.json"),
+    reason="No ground truth cache available",
+)
+def test_full_pipeline_estimate_and_refine():
+    """End-to-end: map -> estimate -> mock observations -> refined estimate."""
+    from components.feature_lookup import load_cache, extract_seeds
+    from components.regime_detection import select_regime_detection_viewports, simulate_query_from_gt
+
+    estimator = ContinuousRegimeEstimator(cache_path="data/ground_truth/cache.json")
+
+    cache = load_cache("data/ground_truth/cache.json")
+    seeds = extract_seeds(cache)
+    test_seeds = [s for s in seeds if s["round_id"] == seeds[0]["round_id"]]
+    grid = np.array(test_seeds[0]["initial_grid"])
+    gt = test_seeds[0]["ground_truth"]
+
+    # Step 1: Map prior
+    estimate = estimator.estimate_from_map(grid)
+    assert estimate.method == "map_prior"
+    assert estimate.survival_rate >= 0
+
+    # Step 2: Simulate some observations
+    viewports = select_regime_detection_viewports(grid, n_viewports=3)
+    rng = np.random.default_rng(42)
+    obs = []
+    for vx, vy, vw, vh in viewports:
+        observed_grid = simulate_query_from_gt(gt, grid.tolist(), vx, vy, vw, vh, rng)
+        obs.append({"vx": vx, "vy": vy, "vw": vw, "vh": vh, "grid": observed_grid})
+
+    # Step 3: Refine
+    refined = estimator.refine_from_observations(estimate, obs, grid)
+    assert refined.method == "observation_refined"
+    assert refined.confidence >= estimate.confidence
