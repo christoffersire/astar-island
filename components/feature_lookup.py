@@ -50,34 +50,10 @@ def extract_seeds(cache):
 # ── Shared helpers ────────────────────────────────────────────────────────────
 
 def normalize_pred(pred):
-    """Renormalize pred so every class >= MIN_PROB and each row sums to 1.
-
-    Algorithm:
-    1. Normalize the raw values to a valid probability distribution
-       (treating all-zero rows as uniform).
-    2. Clamp to MIN_PROB from below.
-    3. Scale the above-floor mass to fill 1 - n*MIN_PROB, then add floor
-       back. This guarantees all values >= MIN_PROB and rows sum to 1.
-    """
-    n = pred.shape[-1]
-    # Step 1: make a valid distribution (handle all-zero rows as uniform)
-    row_sum = pred.sum(axis=-1, keepdims=True)
-    safe_sum = np.where(row_sum > 0, row_sum, 1.0)
-    prob = pred / safe_sum
-    # Replace all-zero rows with uniform
-    is_zero_row = (row_sum == 0)[..., 0]
-    prob[is_zero_row] = 1.0 / n
-
-    # Step 2+3: floor and rescale
-    floor_budget = n * MIN_PROB          # e.g. 6 * 0.01 = 0.06
-    excess = np.maximum(prob - MIN_PROB, 0.0)
-    excess_sum = excess.sum(axis=-1, keepdims=True)
-    # When all classes were already at or below floor (rare edge case),
-    # just return uniform-ish: distribute evenly at MIN_PROB
-    safe_excess = np.where(excess_sum > 0, excess_sum, 1.0)
-    scaled_excess = excess / safe_excess * (1.0 - floor_budget)
-    result = MIN_PROB + scaled_excess
-    return result
+    """Floor at MIN_PROB then renormalize. Matches original feature_predictor.py exactly."""
+    pred = np.maximum(pred, MIN_PROB)
+    pred /= pred.sum(axis=-1, keepdims=True)
+    return pred
 
 
 def _neighbors(x, y, w=W, h=H):
