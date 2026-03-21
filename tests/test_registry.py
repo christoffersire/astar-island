@@ -32,3 +32,12 @@ def test_rank_strategies():
     assert len(ranked) >= 2
     confidences = [c for _, c in ranked]
     assert confidences == sorted(confidences, reverse=True)
+
+
+def test_covariance_ensemble_not_in_default_list():
+    """CovarianceEnsemble requires a weights file, so it should not be
+    in the default strategy list (which is used for backtesting)."""
+    from strategies.registry import _all_strategy_classes
+    from strategies.covariance_ensemble import CovarianceEnsemble
+    classes = _all_strategy_classes()
+    assert CovarianceEnsemble not in classes
