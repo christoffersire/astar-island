@@ -316,6 +316,128 @@ class MarkovPredictor:
         pred /= pred.sum(axis=-1, keepdims=True)
         return pred
 
+    def fit_per_round(self, replay_dir="data/replays", max_replays_per_seed=50,
+                      include_rounds: list[str] | None = None):
+        """Build per-round transition matrices for weighted prediction.
+
+        Stores self.round_transitions[round_id][context_key] = (6, 6) transition matrix.
+        """
+        self.round_transitions = {}
+
+        if not os.path.isdir(replay_dir):
+            return
+
+        for round_id in sorted(os.listdir(replay_dir)):
+            round_dir = os.path.join(replay_dir, round_id)
+            if not os.path.isdir(round_dir):
+                continue
+            if include_rounds is not None and round_id not in include_rounds:
+                continue
+
+            counts = defaultdict(lambda: np.zeros((NUM_CLASSES, NUM_CLASSES)))
+
+            for seed_name in sorted(os.listdir(round_dir)):
+                seed_dir = os.path.join(round_dir, seed_name)
+                if not os.path.isdir(seed_dir):
+                    continue
+
+                replay_files = sorted(
+                    f for f in os.listdir(seed_dir) if f.endswith(".json")
+                )[:max_replays_per_seed]
+
+                for fname in replay_files:
+                    try:
+                        with open(os.path.join(seed_dir, fname)) as f:
+                            data = json.load(f)
+                    except (json.JSONDecodeError, OSError):
+                        continue
+
+                    frames = data.get("frames", [])
+                    if len(frames) < 2:
+                        continue
+
+                    initial_grid = frames[0]["grid"]
+                    for fi in range(len(frames) - 1):
+                        grid_a = frames[fi]["grid"]
+                        grid_b = frames[fi + 1]["grid"]
+                        for y in range(len(grid_a)):
+                            for x in range(len(grid_a[0])):
+                                ctx = _cell_context(initial_grid, x, y)
+                                if ctx is None:
+                                    continue
+                                cls_a = TERRAIN_TO_CLASS.get(grid_a[y][x], 0)
+                                cls_b = TERRAIN_TO_CLASS.get(grid_b[y][x], 0)
+                                counts[ctx][cls_a, cls_b] += 1
+
+            if counts:
+                matrices = {}
+                for ctx, count_matrix in counts.items():
+                    row_sums = count_matrix.sum(axis=1, keepdims=True)
+                    row_sums = np.maximum(row_sums, 1e-10)
+                    matrices[ctx] = count_matrix / row_sums
+                self.round_transitions[round_id] = matrices
+
+        self.fitted = True
+
+    def predict_weighted(self, initial_grid, round_weights: dict[str, float],
+                         n_steps: int = 50) -> np.ndarray | None:
+        """Predict using weighted combination of per-round transition matrices.
+
+        Args:
+            initial_grid: 2D grid (list-of-lists or ndarray).
+            round_weights: {round_id: weight} for blending per-round matrices.
+            n_steps: Number of simulation steps (default 50).
+
+        Returns:
+            (H, W, 6) prediction array, or None if no data.
+        """
+        if not hasattr(self, 'round_transitions') or not self.round_transitions:
+            return None
+
+        grid = initial_grid if isinstance(initial_grid, list) else initial_grid.tolist()
+        h = len(grid)
+        w = len(grid[0]) if h > 0 else 0
+
+        result = np.zeros((h, w, NUM_CLASSES))
+
+        # Cache P^n_steps per context key to avoid redundant matrix powers
+        powered_cache = {}
+
+        for y in range(h):
+            for x in range(w):
+                ctx = _cell_context(grid, x, y)
+                if ctx is None:
+                    cls = TERRAIN_TO_CLASS.get(grid[y][x], 0)
+                    result[y, x, cls] = 1.0
+                    continue
+
+                if ctx not in powered_cache:
+                    # Weighted average of per-round matrices
+                    weighted_matrix = np.zeros((NUM_CLASSES, NUM_CLASSES))
+                    total_weight = 0.0
+                    for rid, w_r in round_weights.items():
+                        if rid in self.round_transitions and ctx in self.round_transitions[rid]:
+                            weighted_matrix += w_r * self.round_transitions[rid][ctx]
+                            total_weight += w_r
+
+                    if total_weight < 1e-10:
+                        powered_cache[ctx] = None
+                    else:
+                        weighted_matrix /= total_weight
+                        powered_cache[ctx] = np.linalg.matrix_power(
+                            weighted_matrix.astype(np.float64), n_steps
+                        )
+
+                P = powered_cache[ctx]
+                if P is None:
+                    result[y, x, 0] = 1.0
+                    continue
+
+                initial_cls = TERRAIN_TO_CLASS.get(grid[y][x], 0)
+                result[y, x] = P[initial_cls]
+
+        return result
+
     def predict_regime_blend(self, initial_grid, regime="survival",
                              confidence=0.5, n_steps=50):
         """Predict with regime-weighted blend of transition matrices.
