@@ -8,6 +8,9 @@ model.pkl*
 # IDE
 .idea/
 
+# Worktrees
+.worktrees/
+
 # Data (too large for git)
 data/replays/
 data/runs/
