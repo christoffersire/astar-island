@@ -129,3 +129,93 @@ def compute_shrunk_covariance(
 
     shrinkage = min(beta / delta, 1.0)
     return (1 - shrinkage) * sample_cov + shrinkage * target
+
+
+from scipy.optimize import minimize
+
+
+def blend_predictions(predictions: list[np.ndarray], weights: np.ndarray) -> np.ndarray:
+    """Weighted average of prediction tensors."""
+    stacked = np.stack(predictions)
+    return np.tensordot(weights, stacked, axes=([0], [0]))
+
+
+def _evaluate_blend_kl(weights, data, round_ids, strategy_names):
+    """Compute worst-fold weighted KL for a given weight vector."""
+    weights = np.array(weights)
+    worst_kl = 0.0
+    for rid in round_ids:
+        entry = data[rid]
+        fold_scores = []
+        for seed_idx in range(len(entry["ground_truths"])):
+            gt = np.array(entry["ground_truths"][seed_idx])
+            preds = [entry["predictions"][s][seed_idx] for s in strategy_names]
+            blend = blend_predictions(preds, weights)
+            score = weighted_kl_score(gt, blend)
+            fold_scores.append(score)
+        mean_score = np.mean(fold_scores)
+        worst_kl = max(worst_kl, 100.0 - mean_score)
+    return worst_kl
+
+
+def optimize_weights(data, covariances, objective="worst_fold_kl"):
+    """Find optimal blend weights per context group.
+
+    Uses numerical optimization with actual KL objective.
+    Initial point from inverse-covariance (minimum variance portfolio).
+    """
+    strategy_names = sorted(next(iter(data.values()))["predictions"].keys())
+    n_strats = len(strategy_names)
+    all_round_ids = sorted(data.keys())
+
+    survival_rounds = [rid for rid in all_round_ids if data[rid]["survival_rate"] >= 0.15]
+    collapse_rounds = [rid for rid in all_round_ids if data[rid]["survival_rate"] < 0.15]
+    if len(collapse_rounds) < 2:
+        collapse_rounds = all_round_ids
+
+    result = {}
+    for group_name, cov in covariances.items():
+        group_weights = {}
+        for regime_label, round_subset in [
+            ("survival_weights", survival_rounds),
+            ("collapse_weights", collapse_rounds),
+        ]:
+            try:
+                cov_inv = np.linalg.inv(cov)
+                ones = np.ones(n_strats)
+                w0 = cov_inv @ ones / (ones @ cov_inv @ ones)
+                w0 = np.clip(w0, 0, None)
+                w0 /= w0.sum()
+            except np.linalg.LinAlgError:
+                w0 = np.ones(n_strats) / n_strats
+
+            constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0}]
+            bounds = [(0.0, 1.0)] * n_strats
+
+            res = minimize(
+                _evaluate_blend_kl, w0,
+                args=(data, round_subset, strategy_names),
+                method="SLSQP", bounds=bounds, constraints=constraints,
+                options={"maxiter": 200, "ftol": 1e-8},
+            )
+
+            w = res.x
+            w = np.clip(w, 0, None)
+            w /= w.sum()
+            group_weights[regime_label] = w.tolist()
+        result[group_name] = group_weights
+    return result
+
+
+def save_weights(weights, strategy_names, path):
+    """Save optimized weights as JSON with strategy name mapping."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    payload = {"strategy_names": strategy_names, "weights": weights}
+    with open(path, "w") as f:
+        json.dump(payload, f, indent=2)
+
+
+def load_weights(path):
+    """Load pre-computed weight tables."""
+    with open(path) as f:
+        return json.load(f)

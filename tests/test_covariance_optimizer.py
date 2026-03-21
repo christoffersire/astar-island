@@ -91,3 +91,62 @@ def test_compute_shrunk_covariance_between_raw_and_identity():
     for i in range(n_strategies):
         assert min(raw_cov[i, i], mean_var) <= shrunk[i, i] + 0.01
         assert shrunk[i, i] <= max(raw_cov[i, i], mean_var) + 0.01
+
+
+from components.covariance_optimizer import (
+    optimize_weights,
+    blend_predictions,
+    save_weights,
+    load_weights,
+)
+
+
+def test_blend_predictions_weighted_average():
+    preds = [
+        np.full((H, W, NUM_CLASSES), 1.0 / NUM_CLASSES),
+        np.zeros((H, W, NUM_CLASSES)),
+    ]
+    preds[1][:, :, 0] = 1.0  # deterministic class 0
+    weights = np.array([0.5, 0.5])
+    blend = blend_predictions(preds, weights)
+    expected_c0 = (1.0 / NUM_CLASSES + 1.0) / 2
+    assert abs(blend[0, 0, 0] - expected_c0) < 1e-6
+
+
+def test_blend_predictions_single_strategy():
+    pred = np.random.dirichlet([1] * NUM_CLASSES, size=(H, W))
+    weights = np.array([1.0])
+    blend = blend_predictions([pred], weights)
+    assert np.allclose(blend, pred)
+
+
+def test_optimize_weights_returns_valid_weights():
+    data = _make_fake_data(n_rounds=5, n_strategies=3)
+    errors = compute_strategy_errors(data, context_groups=False)
+    round_ids = sorted(errors["global"].keys())
+    err_matrix = np.array([errors["global"][rid] for rid in round_ids])
+    cov = compute_shrunk_covariance(err_matrix)
+
+    result = optimize_weights(data, {"global": cov})
+    assert "global" in result
+    for regime_key in ["collapse_weights", "survival_weights"]:
+        w = result["global"][regime_key]
+        assert len(w) == 3
+        assert all(wi >= -0.01 for wi in w)
+        assert abs(sum(w) - 1.0) < 0.01
+
+
+def test_save_load_weights_roundtrip(tmp_path):
+    weights = {
+        "global": {
+            "collapse_weights": [0.3, 0.3, 0.4],
+            "survival_weights": [0.5, 0.2, 0.3],
+        }
+    }
+    names = ["strat_a", "strat_b", "strat_c"]
+    path = str(tmp_path / "weights.json")
+    save_weights(weights, names, path)
+    loaded = load_weights(path)
+    assert loaded["strategy_names"] == names
+    assert loaded["weights"]["global"]["collapse_weights"] == [0.3, 0.3, 0.4]
+    assert loaded["weights"]["global"]["survival_weights"] == [0.5, 0.2, 0.3]
