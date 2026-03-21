@@ -47,7 +47,8 @@ RETRY = retry.Retry(deadline=60, maximum=3)
 
 def _get_client():
     """Get a GCS client using default credentials."""
-    return storage.Client()
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    return storage.Client(project=project)
 
 
 def _get_bucket(client=None):
