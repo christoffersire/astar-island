@@ -1,2 +1,3 @@
 from evaluation.backtest import backtest_strategy, BacktestResult, make_mock_query_fn
 from evaluation.compare import compare_strategies
+from evaluation.collect_predictions import collect_strategy_predictions, load_collected_predictions
