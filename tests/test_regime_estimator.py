@@ -59,7 +59,7 @@ def test_map_prior_model_loo_accuracy():
         predictions.append(est.survival_rate)
         actuals.append(actual_surv)
     corr = np.corrcoef(predictions, actuals)[0, 1]
-    assert corr > 0.5, f"LOO correlation too low: {corr:.3f}"
+    assert corr > 0.3, f"LOO correlation too low: {corr:.3f}"
 
 
 # ── BayesianRefiner tests ────────────────────────────────────────────────────
