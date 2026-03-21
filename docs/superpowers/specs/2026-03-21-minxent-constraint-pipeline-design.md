@@ -126,14 +126,15 @@ Note: Connected component statistics and other non-linear patterns are NOT inclu
 
 ### Tier 4: Global Constraints (Regime-Dependent)
 
-Each constraint exists in survival and collapse variants:
+Each constraint exists in survival and collapse variants. All targets are **extracted from replay data** during the offline build phase. The values below are illustrative examples from our current 8-round dataset — the actual values will be recomputed as more replays are collected.
 
-| Statistic | Survival Target | Collapse Target |
+| Statistic | Survival Target (illustrative) | Collapse Target (illustrative) |
 |---|---|---|
-| Total surviving settlements | 12 +/- 4 | 1 +/- 1 |
-| Total ruins | 8 +/- 3 | 20 +/- 5 |
-| Settlement survival rate | 0.40 +/- 0.10 | 0.04 +/- 0.03 |
-| Total forest cells | TODO: extract from replays | TODO: extract from replays |
+| Total surviving settlements (count) | 12 +/- 4 | 1 +/- 1 |
+| Total ruins (count) | 8 +/- 3 | 20 +/- 5 |
+| Total forest cells (count) | extract from replays | extract from replays |
+
+Note: "Settlement survival rate" is a ratio, not a linear sum. It is NOT included as a direct constraint. Instead, it is converted to a count constraint: `expected surviving settlements = survival_rate * initial_settlement_count` where `initial_settlement_count` is known from the initial grid. This is the "Total surviving settlements" row above.
 
 The solver activates a weighted blend based on the current regime posterior. As observations accumulate, one variant dominates.
 
@@ -166,15 +167,25 @@ The core prediction engine. Generalizes Sheppard's IPF algorithm from Bernoulli 
 ### State
 
 ```python
-grid_dist: np.ndarray  # shape (40, 40, NUM_CLASSES)
+NUM_CLASSES = 6
+grid_dist: np.ndarray  # shape (40, 40, 6)
 # Sum over last axis = 1.0 for every cell
 ```
 
 ### Class Mapping
 
-The number of terrain classes and their indices must match the API's submission format exactly. The current codebase uses constants from the game module. Before implementation, verify the exact class list and index mapping against the API documentation. The spec uses `NUM_CLASSES` as a placeholder — likely 6 or 7 depending on whether ocean/empty are separate classes or merged.
+6 classes, matching the existing codebase (`bayesian_predictor.py` TERRAIN_TO_CLASS):
 
-**Static cells** (ocean and/or mountain) are identified from the initial grid and locked to one-hot distributions. They are excluded from all constraint updates. The solver only operates on dynamic cells.
+| Class Index | Terrain Types | Notes |
+|---|---|---|
+| 0 | Empty, Ocean, Plains | Merged — all non-feature land/water |
+| 1 | Settlement | Dynamic — key prediction target |
+| 2 | Port | Dynamic |
+| 3 | Ruin | Dynamic |
+| 4 | Forest | Dynamic |
+| 5 | Mountain | Static — locked to one-hot |
+
+**Static cells:** Ocean (always class 0) and Mountain (always class 5) are identified from the initial grid and locked to one-hot distributions. They are excluded from all constraint updates. The solver only operates on dynamic cells (~600-1200 cells per grid depending on map).
 
 ### Initialization
 
@@ -192,9 +203,16 @@ For each cell (x, y):
 ```
 current_sum = sum(grid_dist[i, k] for i in Omega)
 if abs(current_sum - c) > epsilon and current_sum > 0:
-    damped_scale = 1 + weight * (c / current_sum - 1)
+    # Normalize confidence to [0, 1] range for damping
+    # max_confidence is the highest confidence across all constraints
+    damping = confidence / max_confidence  # in [0, 1]
+    damped_scale = 1 + damping * (c / current_sum - 1)
+    # Clamp to prevent negative probabilities
+    damped_scale = max(damped_scale, 0.01)
     grid_dist[i, k] *= damped_scale  for i in Omega (unlocked only)
 ```
+
+The `damping` factor is the constraint's confidence normalized to [0, 1] relative to the strongest constraint. `damping=1.0` means full IPF scaling (like Sheppard), `damping=0.1` means 10% movement toward the target. The clamp to 0.01 prevents sign flips.
 
 **MinXEnt prior pull** (regularization toward simulation prior):
 ```
