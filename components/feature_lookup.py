@@ -69,23 +69,29 @@ def _is_coastal(x, y, grid):
 
 # ── A1: Terrain-type baseline ─────────────────────────────────────────────────
 
-def build_terrain_baseline(seeds):
-    """Compute mean GT distribution per initial terrain type."""
-    accum = defaultdict(lambda: np.zeros(NUM_CLASSES))
-    counts = defaultdict(int)
+def build_terrain_baseline(seeds, weights=None):
+    """Compute mean GT distribution per initial terrain type.
 
-    for seed in seeds:
+    Args:
+        seeds: List of seed dicts with initial_grid and ground_truth.
+        weights: Optional per-seed weights for regime-weighted blending. If None, equal weights.
+    """
+    accum = defaultdict(lambda: np.zeros(NUM_CLASSES))
+    weight_totals = defaultdict(float)
+
+    for i, seed in enumerate(seeds):
+        w = weights[i] if weights is not None else 1.0
         grid = np.array(seed["initial_grid"])
         gt = seed["ground_truth"]
         for y in range(H):
             for x in range(W):
                 terrain = grid[y, x]
-                accum[terrain] += gt[y, x]
-                counts[terrain] += 1
+                accum[terrain] += w * gt[y, x]
+                weight_totals[terrain] += w
 
     baseline = {}
     for terrain in accum:
-        baseline[terrain] = accum[terrain] / counts[terrain]
+        baseline[terrain] = accum[terrain] / weight_totals[terrain]
     return baseline
 
 
@@ -137,23 +143,29 @@ def extract_cell_features(x, y, grid):
     return (terrain, adj_settlement_bin, adj_forest_bin, coastal)
 
 
-def build_feature_lookup(seeds):
-    """Build lookup table: feature_key -> mean GT distribution."""
-    accum = defaultdict(lambda: np.zeros(NUM_CLASSES))
-    counts = defaultdict(int)
+def build_feature_lookup(seeds, weights=None):
+    """Build lookup table: feature_key -> mean GT distribution.
 
-    for seed in seeds:
+    Args:
+        seeds: List of seed dicts with initial_grid and ground_truth.
+        weights: Optional per-seed weights for regime-weighted blending. If None, equal weights.
+    """
+    accum = defaultdict(lambda: np.zeros(NUM_CLASSES))
+    weight_totals = defaultdict(float)
+
+    for i, seed in enumerate(seeds):
+        w = weights[i] if weights is not None else 1.0
         grid = seed["initial_grid"]
         gt = seed["ground_truth"]
         for y in range(H):
             for x in range(W):
                 key = extract_cell_features(x, y, grid)
-                accum[key] += gt[y, x]
-                counts[key] += 1
+                accum[key] += w * gt[y, x]
+                weight_totals[key] += w
 
     lookup = {}
     for key in accum:
-        lookup[key] = accum[key] / counts[key]
+        lookup[key] = accum[key] / weight_totals[key]
     return lookup
 
 
