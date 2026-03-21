@@ -55,7 +55,8 @@ class RegimeEstimate:
     method: str                    # "map_prior", "observation_refined", etc.
 
 class ContinuousRegimeEstimator:
-    def estimate_from_map(initial_grids: list[np.ndarray]) -> RegimeEstimate
+    def estimate_from_map(initial_grid: np.ndarray) -> RegimeEstimate
+        # All seeds share the same initial grid; pass any one seed's grid
     def refine_from_observations(estimate: RegimeEstimate,
                                   observations: list,
                                   initial_grid: np.ndarray) -> RegimeEstimate
@@ -71,7 +72,7 @@ class ContinuousRegimeEstimator:
 
 **Features per round:**
 - Settlement count, port count, coastal settlement count
-- Forest density, mountain count
+- Forest density, mountain count (extracted from `terrain_distribution[5]` — not in `MapAnalysis`, computed directly)
 - Settlement clustering metrics (from `analyze_map()`)
 - Quadrant balance (settlement distribution across 4 quadrants)
 - Port-to-settlement ratio
@@ -133,13 +134,14 @@ class CellTransitionModel:
 
 **Key change:** Instead of hardcoded `mu_surv=0.40` / `mu_coll=0.04` and binary classification, the prior is continuous and data-driven. No binary regime — just a continuous survival rate that the ensemble framework consumes.
 
-**Implementation:** Extends `BetaRegimeEstimator` with `init_from_prior(survival_rate, confidence)` method. No new file needed for this component — it lives in `components/regime_estimator.py` alongside the orchestrator.
+**Implementation:** `BayesianRefiner` wraps a `BetaRegimeEstimator` instance, initializing it from the MapPriorModel's output via `init_from_prior(survival_rate, confidence)` rather than the hardcoded `mu_surv`/`mu_coll` defaults. Lives in `components/regime_estimator.py` alongside the orchestrator.
 
 ```python
 class BayesianRefiner:
     def __init__(self, prior: RegimeEstimate)
+        # Creates internal BetaRegimeEstimator with prior-derived alpha/beta
     def update(observations: list, initial_grid: np.ndarray) -> RegimeEstimate
-    def blend_weight() -> float  # Continuous [0, 1] for ensemble consumption
+    def blend_weight() -> float  # Delegates to internal BetaRegimeEstimator.blend_weight()
 ```
 
 ---
@@ -180,7 +182,9 @@ class MarkovStandaloneStrategy(Strategy):
     name = "markov_standalone"
 
     def predict(round_id, initial_states, query_fn, budget):
-        # 1. Fit MarkovPredictor on all training replays (exclude held-out round)
+        # 1. Fit MarkovPredictor on training replays (filter replay_dir to
+        #    only include rounds in self.train_round_ids — MarkovPredictor.fit()
+        #    needs an include_rounds or exclude_rounds parameter added)
         # 2. 5-10 queries for regime detection
         # 3. predict_regime_blend() with detected regime + confidence
         # 4. Post-process: enforce_floor + normalize
@@ -188,6 +192,7 @@ class MarkovStandaloneStrategy(Strategy):
 
 - **Query budget:** (5, 10)
 - **Expected backtest:** ~70-75. Value is in uncorrelated errors, not raw score.
+- **Implementation note:** `MarkovPredictor.fit()` currently has no round-filtering parameter. Add `include_rounds: list[str] | None = None` to filter the replay directory listing. Required for LOO backtesting.
 
 ### Strategy 2: V2FeatureStrategy
 
@@ -271,6 +276,10 @@ class StrategyDiversityAnalyzer:
 - PCA: effective dimensions increase from ~2 (current) to 4-5
 - Ensemble worst-fold improves > 2 points with new strategies added
 
+**Abort/pivot criteria:**
+- If a new strategy backtests below 65 or has error correlation > 0.85 with all existing strategies, drop it from the registry and do not include it in the ensemble.
+- If no new strategy meets the portfolio value criterion, focus compute on improving Worktree 1's regime estimator and tuning existing strategy hyperparameters instead.
+
 ---
 
 ## Data Flow
@@ -303,11 +312,14 @@ Replays (4,500+ sims) ──────────┤
                                     ┌────┴────┐
                                     v         v
                               7 strategies   CellTransitionModel.predict()
-                              predict()      (regime-conditioned)
-                                    │         │
-                                    v         v
+                              predict()      (regime-conditioned, internal to
+                                    │        regime estimator — NOT a separate
+                                    │        ensemble input. Used for SHAP
+                                    │        research and as optional component
+                                    │        within strategies that want it.)
+                                    v
                               Covariance Ensemble Framework
-                              (separate session, consumes all predictions + regime alpha)
+                              (separate session, consumes strategy predictions + regime alpha)
 ```
 
 ---
