@@ -108,3 +108,51 @@ def test_bayesian_refiner_blend_weight_range():
     refiner = BayesianRefiner(prior)
     w = refiner.blend_weight()
     assert 0.0 <= w <= 1.0
+
+
+# ── ContinuousRegimeEstimator tests ─────────────────────────────────────────
+
+from components.regime_estimator import ContinuousRegimeEstimator
+
+
+@pytest.mark.skipif(
+    not __import__("os").path.exists("data/ground_truth/cache.json"),
+    reason="No ground truth cache available",
+)
+def test_continuous_regime_estimator_estimate_from_map():
+    estimator = ContinuousRegimeEstimator(cache_path="data/ground_truth/cache.json")
+    from components.feature_lookup import load_cache, extract_seeds
+
+    cache = load_cache("data/ground_truth/cache.json")
+    seeds = extract_seeds(cache)
+    grid = np.array(seeds[0]["initial_grid"])
+    estimate = estimator.estimate_from_map(grid)
+    assert isinstance(estimate, RegimeEstimate)
+    assert estimate.method == "map_prior"
+    assert 0.0 <= estimate.confidence <= 1.0
+
+
+@pytest.mark.skipif(
+    not __import__("os").path.exists("data/ground_truth/cache.json"),
+    reason="No ground truth cache available",
+)
+def test_continuous_regime_estimator_refine():
+    estimator = ContinuousRegimeEstimator(cache_path="data/ground_truth/cache.json")
+    from components.feature_lookup import load_cache, extract_seeds
+    from core.types import SETTLEMENT, EMPTY
+
+    cache = load_cache("data/ground_truth/cache.json")
+    seeds = extract_seeds(cache)
+    grid = seeds[0]["initial_grid"]
+    estimate = estimator.estimate_from_map(np.array(grid))
+    obs = [
+        {
+            "vx": 0,
+            "vy": 0,
+            "vw": 15,
+            "vh": 15,
+            "grid": [[EMPTY] * 15 for _ in range(15)],
+        }
+    ]
+    refined = estimator.refine_from_observations(estimate, obs, grid)
+    assert refined.method == "observation_refined"

@@ -266,3 +266,76 @@ class BayesianRefiner:
     def blend_weight(self) -> float:
         """Return the gamma-scaled blend weight from the Beta estimator."""
         return self.beta_estimator.blend_weight()
+
+
+class ContinuousRegimeEstimator:
+    """Orchestrates map-prior estimation and Bayesian observation refinement.
+
+    Optionally wraps a CellTransitionModel for cell-level predictions
+    (requires XGBoost + replay data; lazy-loaded).
+    """
+
+    def __init__(
+        self,
+        cache_path: str = "data/ground_truth/cache.json",
+        replay_dir: str = "data/replays",
+        exclude_rounds: list[str] | None = None,
+    ):
+        self.cache_path = cache_path
+        self.replay_dir = replay_dir
+        self.exclude_rounds = exclude_rounds
+        self.map_prior = MapPriorModel(cache_path=cache_path)
+        self.map_prior.fit(exclude_rounds=exclude_rounds)
+        self._cell_model = None  # Lazy-loaded
+
+    def estimate_from_map(self, initial_grid: np.ndarray) -> RegimeEstimate:
+        """Predict survival rate from the initial grid using map-prior model."""
+        return self.map_prior.predict(initial_grid)
+
+    def refine_from_observations(
+        self,
+        estimate: RegimeEstimate,
+        observations: list,
+        initial_grid,
+    ) -> RegimeEstimate:
+        """Refine an estimate using viewport observations via Bayesian updating."""
+        refiner = BayesianRefiner(estimate)
+        return refiner.update(observations, initial_grid)
+
+    def cell_transition_probs(
+        self,
+        initial_grid: np.ndarray,
+        regime_estimate: float,
+    ) -> np.ndarray:
+        """Predict (H, W, 6) per-cell distributions using CellTransitionModel.
+
+        Lazy-loads the cell model on first call.
+        """
+        if self._cell_model is None:
+            import os
+
+            from components.cell_transition_model import CellTransitionModel
+
+            self._cell_model = CellTransitionModel()
+            if os.path.exists(self.replay_dir):
+                include = (
+                    None
+                    if self.exclude_rounds is None
+                    else [
+                        d
+                        for d in os.listdir(self.replay_dir)
+                        if d not in (self.exclude_rounds or [])
+                    ]
+                )
+                self._cell_model.fit(
+                    replay_dir=self.replay_dir,
+                    include_rounds=include,
+                    max_replays_per_seed=20,
+                )
+        analysis = analyze_map(initial_grid)
+        round_features = {
+            "n_ports": analysis.n_ports,
+            "n_settlements": analysis.n_settlements,
+            "n_coastal": analysis.coastal_settlements,
+        }
+        return self._cell_model.predict(initial_grid, round_features)
