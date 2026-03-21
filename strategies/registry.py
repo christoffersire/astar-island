@@ -19,6 +19,21 @@ def _all_strategy_classes() -> list[type[Strategy]]:
         classes.append(V5Strategy)
     except ImportError:
         pass
+    try:
+        from strategies.markov_standalone import MarkovStandaloneStrategy
+        classes.append(MarkovStandaloneStrategy)
+    except ImportError:
+        pass
+    try:
+        from strategies.v2_feature import V2FeatureStrategy
+        classes.append(V2FeatureStrategy)
+    except ImportError:
+        pass
+    try:
+        from strategies.spatial_smooth import SpatialSmoothStrategy
+        classes.append(SpatialSmoothStrategy)
+    except ImportError:
+        pass
     return classes
 
 

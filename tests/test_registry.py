@@ -32,3 +32,11 @@ def test_rank_strategies():
     assert len(ranked) >= 2
     confidences = [c for _, c in ranked]
     assert confidences == sorted(confidences, reverse=True)
+
+
+def test_registry_includes_new_strategies():
+    strategies = list_strategies()
+    names = [s.name for s in strategies]
+    assert "markov_standalone" in names
+    assert "v2_feature" in names
+    assert "spatial_smooth" in names
