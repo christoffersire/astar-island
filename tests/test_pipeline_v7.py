@@ -64,8 +64,9 @@ def test_end_to_end_survival_detection():
     pred = blend_and_finalize(scenarios, weights, [obs], grid)
     assert pred.shape == (10, 10, NUM_CLASSES)
     np.testing.assert_allclose(pred.sum(axis=-1), 1.0, atol=1e-6)
-    # Observed cell should be hard-constrained to settlement
-    assert pred[3, 3, 1] > 0.9
+    # Observed settlement should have boosted probability (Bayesian update,
+    # not hard one-hot since observations are stochastic samples)
+    assert pred[3, 3, 1] > 0.5
 
 
 def test_end_to_end_collapse_detection():

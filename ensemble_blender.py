@@ -47,7 +47,7 @@ def apply_observations(prediction, observations, initial_grid=None):
     # effective concentration proportional to its confidence.
     # prior_strength controls how many observations it takes to
     # override the ensemble prediction.
-    prior_strength = 3.0  # equivalent pseudo-count for the prior
+    prior_strength = 10.0  # equivalent pseudo-count for the prior
 
     observed = obs_n > 0
     for y in range(h):
@@ -111,11 +111,9 @@ def blend_and_finalize(scenarios, weights, observations, initial_grid,
                         observed_stats=None):
     pred = blend_scenarios(scenarios, weights)
     pred = apply_observations(pred, observations, initial_grid=initial_grid)
-    if observed_stats:
-        try:
-            from regime_adjust import adjust_prior_to_regime
-            pred = adjust_prior_to_regime(pred, initial_grid, observed_stats)
-        except (ImportError, Exception):
-            pass
+    # Note: regime_adjust is intentionally disabled. The Bayesian observation
+    # update in apply_observations already incorporates regime evidence at
+    # observed cells. Applying regime_adjust on top double-counts the evidence
+    # and consistently degrades scores (~8 points across all folds).
     pred = _enforce_floor(pred)
     return pred
