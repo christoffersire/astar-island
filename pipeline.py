@@ -54,6 +54,10 @@ from feature_predictor import (
     predict_feature_lookup,
     normalize_pred,
 )
+from feature_predictor_v2 import (
+    build_feature_lookup_v2,
+    predict_feature_lookup_v2,
+)
 from collections import defaultdict
 from regime_predictor import classify_round_regime
 from beta_regime import BetaRegimeEstimator
@@ -150,9 +154,15 @@ def api_submit(round_id, seed_index, prediction):
 
 # ── Endpoint prior builder ────────────────────────────────────────────────────
 
-def build_endpoint_prior(grid, lookup, baseline, markov_pred, regime, markov_weight):
-    """Build a single endpoint prior from feature lookup + Markov blend."""
-    if lookup is not None and baseline is not None:
+def build_endpoint_prior(grid, lookup, baseline, markov_pred, regime, markov_weight,
+                         lookup_v2=None):
+    """Build a single endpoint prior from feature lookup + Markov blend.
+
+    Uses v2 features if lookup_v2 is provided, otherwise falls back to v1.
+    """
+    if lookup_v2 is not None and baseline is not None:
+        lookup_pred = predict_feature_lookup_v2(grid, lookup_v2, baseline)
+    elif lookup is not None and baseline is not None:
         lookup_pred = predict_feature_lookup(grid, lookup, baseline)
     else:
         lookup_pred = np.full((H, W, NUM_CLASSES), 1.0 / NUM_CLASSES)
@@ -535,6 +545,7 @@ def solve():
     print("\n[2] Building endpoint priors (feature lookup + Markov)...")
     gt_cache_path = os.path.join("data", "ground_truth_cache.json")
     survival_lookup = collapse_lookup = None
+    survival_lookup_v2 = collapse_lookup_v2 = None
     survival_baseline = collapse_baseline = None
     mu_surv = 0.40
     mu_coll = 0.04
@@ -561,9 +572,11 @@ def solve():
 
             if survival_seeds:
                 survival_lookup = build_feature_lookup(survival_seeds)
+                survival_lookup_v2 = build_feature_lookup_v2(survival_seeds)
                 survival_baseline = build_terrain_baseline(survival_seeds)
             if collapse_seeds:
                 collapse_lookup = build_feature_lookup(collapse_seeds)
+                collapse_lookup_v2 = build_feature_lookup_v2(collapse_seeds)
                 collapse_baseline = build_terrain_baseline(collapse_seeds)
 
             if surv_rates:
@@ -602,6 +615,7 @@ def solve():
         surv_prior = build_endpoint_prior(
             grid, survival_lookup, survival_baseline,
             markov_pred, "survival", MARKOV_WEIGHT,
+            lookup_v2=survival_lookup_v2,
         )
         surv_predictor = BayesianGridPredictor(
             grid, prior_predictions=surv_prior, prior_strength=PRIOR_STRENGTH,
@@ -611,6 +625,7 @@ def solve():
         coll_prior = build_endpoint_prior(
             grid, collapse_lookup, collapse_baseline,
             markov_pred, "collapse", MARKOV_WEIGHT_COLLAPSE,
+            lookup_v2=collapse_lookup_v2,
         )
         coll_predictor = BayesianGridPredictor(
             grid, prior_predictions=coll_prior, prior_strength=PRIOR_STRENGTH,
