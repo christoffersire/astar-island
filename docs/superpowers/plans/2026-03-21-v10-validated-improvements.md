@@ -198,6 +198,91 @@ git commit -m "feat: add class-aware probability floor (+3.57 pts validated)"
 
 ---
 
+## Phase 1.5: Sync Full Replay Data from GCS (run in parallel with Phase 1)
+
+### Task 1.5: Pull missing replays and extract parameters on GCP
+
+Local replay data has 14 rounds with 40-90 replays/seed. GCS has 16 rounds with 80-200+ replays/seed (11K+ files total at `gs://astar-island-data/replays/`). The 2D regime kernel needs robust per-round parameter estimates from the full dataset.
+
+- [ ] **Step 1: Sync missing rounds locally (or verify GCS access)**
+
+```bash
+python gcs_data.py pull replays
+```
+
+Or if running on a GCP VM with bucket access:
+```bash
+gsutil -m rsync -r gs://astar-island-data/replays/ data/replays/
+```
+
+This pulls all 16 rounds. Verify with:
+```bash
+ls data/replays/ | wc -l  # should be 16
+for d in data/replays/*/; do echo "$(basename $d): $(find $d -name '*.json' | wc -l) files"; done
+```
+
+- [ ] **Step 2: Run full parameter extraction on GCP (optional, for maximum robustness)**
+
+If running on a GCP VM (recommended for the full 11K replays):
+
+```bash
+python -c "
+import sys; sys.path.insert(0, '.')
+from components.parameter_extractor import ParameterExtractor
+import json
+
+ext = ParameterExtractor(replay_dir='data/replays')
+ext.fit(max_replays_per_seed=200)  # use ALL replays
+
+# Save results as compact JSON for local use
+results = {}
+for rid, (surv, wealth) in ext.get_all_vectors().items():
+    results[rid] = {'survival_rate': surv, 'wealth_port': wealth}
+
+with open('data/regime_parameters.json', 'w') as f:
+    json.dump(results, f, indent=2)
+
+print(f'Extracted parameters for {len(results)} rounds')
+for rid, params in sorted(results.items()):
+    print(f'  {rid[:8]}: surv={params[\"survival_rate\"]:.3f}, wealth={params[\"wealth_port\"]:.3f}')
+"
+```
+
+Upload results to GCS for local access:
+```bash
+gsutil cp data/regime_parameters.json gs://astar-island-data/configs/regime_parameters.json
+```
+
+- [ ] **Step 3: Add `regime_parameters.json` loading to ParameterExtractor**
+
+Add a class method to load pre-computed parameters instead of re-extracting from replays:
+
+```python
+@classmethod
+def from_json(cls, path: str = "data/regime_parameters.json") -> "ParameterExtractor":
+    """Load pre-computed parameters from JSON (avoids re-reading all replays)."""
+    import json
+    ext = cls()
+    with open(path) as f:
+        data = json.load(f)
+    for rid, params in data.items():
+        ext.round_params[rid] = (params["survival_rate"], params["wealth_port"])
+    wealth_values = [w for _, w in ext.round_params.values() if w is not None]
+    ext._default_wealth = float(np.mean(wealth_values)) if wealth_values else -0.27
+    return ext
+```
+
+This means V10 can use pre-computed parameters (fast startup) or extract from replays on the fly (for GCP backtest runs).
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add components/parameter_extractor.py
+git commit -m "feat: add JSON loading for pre-computed regime parameters"
+```
+
+---
+
 ## Phase 2: Parameter Extractor
 
 ### Task 2: Build ParameterExtractor
@@ -1090,7 +1175,20 @@ print(f'Final best: {best_score:.2f} with {best_params}')
 "
 ```
 
-This is 4 × 3 × 4 × 4 = 192 combinations. Each backtest takes ~5 seconds locally, so ~16 minutes total. If too slow, deploy to GCP.
+This is 4 × 3 × 4 × 4 = 192 combinations. Each backtest takes ~5 seconds locally, so ~16 minutes total.
+
+**GCP alternative (for faster iteration):** Deploy to a GCP VM and parallelize:
+
+```bash
+# On GCP VM with data synced:
+# Split the grid into chunks and run in parallel
+python gcp/train_xgboost.py  # or custom sweep script
+
+# Or use the existing GCP backtest infrastructure:
+python gcp/backtest_all.py --strategy v10_validated --sweep bandwidth,markov_base
+```
+
+The `gcp/` directory has deployment scripts (`deploy_backtest_all.sh`, etc.) for running compute-heavy workloads.
 
 - [ ] **Step 2: Update V10 defaults with optimal parameters**
 
