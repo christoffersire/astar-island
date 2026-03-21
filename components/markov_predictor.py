@@ -72,11 +72,17 @@ class MarkovPredictor:
         self.fitted = False
         self.regime_transitions = {}  # regime -> {ctx -> (6,6) matrix}
 
-    def fit(self, replay_dir="data/replays", max_replays_per_seed=50):
+    def fit(self, replay_dir="data/replays", max_replays_per_seed=50,
+            include_rounds: list[str] | None = None):
         """Fit transition matrices from all available replay data.
 
         Extracts transitions from consecutive frame pairs and groups
         by cell context (computed from the initial grid, year 0).
+
+        Args:
+            replay_dir: Directory containing replay round subdirectories.
+            max_replays_per_seed: Maximum replays to load per seed directory.
+            include_rounds: If provided, only use these round directory names.
         """
         if not os.path.exists(replay_dir):
             print(f"[markov] No replay dir at {replay_dir}")
@@ -84,6 +90,8 @@ class MarkovPredictor:
 
         round_dirs = [d for d in os.listdir(replay_dir)
                       if os.path.isdir(os.path.join(replay_dir, d))]
+        if include_rounds is not None:
+            round_dirs = [d for d in round_dirs if d in include_rounds]
         total_replays = 0
         total_transitions = 0
 
@@ -111,11 +119,16 @@ class MarkovPredictor:
               f"{total_transitions:,} transitions across {n_contexts} contexts")
 
     def fit_per_regime(self, replay_dir="data/replays", regime_map=None,
-                       max_replays_per_seed=50):
+                       max_replays_per_seed=50,
+                       include_rounds: list[str] | None = None):
         """Fit separate transition matrices per regime.
 
-        regime_map: dict {round_id: "survival" | "collapse"}
-        If not provided, uses all data as single regime.
+        Args:
+            replay_dir: Directory containing replay round subdirectories.
+            regime_map: dict {round_id: "survival" | "collapse"}.
+                If not provided, uses all data as single regime.
+            max_replays_per_seed: Maximum replays to load per seed directory.
+            include_rounds: If provided, only use these round directory names.
         """
         if not os.path.exists(replay_dir):
             return
@@ -127,6 +140,8 @@ class MarkovPredictor:
 
         round_dirs = [d for d in os.listdir(replay_dir)
                       if os.path.isdir(os.path.join(replay_dir, d))]
+        if include_rounds is not None:
+            round_dirs = [d for d in round_dirs if d in include_rounds]
 
         for round_id in sorted(round_dirs):
             regime = "unknown"

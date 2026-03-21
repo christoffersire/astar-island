@@ -41,3 +41,11 @@ def test_covariance_ensemble_not_in_default_list():
     from strategies.covariance_ensemble import CovarianceEnsemble
     classes = _all_strategy_classes()
     assert CovarianceEnsemble not in classes
+
+
+def test_registry_includes_new_strategies():
+    strategies = list_strategies()
+    names = [s.name for s in strategies]
+    assert "markov_standalone" in names
+    assert "v2_feature" in names
+    assert "spatial_smooth" in names
