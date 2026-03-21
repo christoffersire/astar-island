@@ -60,3 +60,51 @@ def test_map_prior_model_loo_accuracy():
         actuals.append(actual_surv)
     corr = np.corrcoef(predictions, actuals)[0, 1]
     assert corr > 0.5, f"LOO correlation too low: {corr:.3f}"
+
+
+# ── BayesianRefiner tests ────────────────────────────────────────────────────
+
+from components.regime_estimator import BayesianRefiner
+
+
+def test_bayesian_refiner_init_from_prior():
+    prior = RegimeEstimate(survival_rate=0.35, confidence=0.7, method="map_prior")
+    refiner = BayesianRefiner(prior)
+    assert abs(refiner.beta_estimator.mean() - 0.35) < 0.1
+
+
+def test_bayesian_refiner_update_shifts_estimate():
+    prior = RegimeEstimate(survival_rate=0.5, confidence=0.5, method="map_prior")
+    refiner = BayesianRefiner(prior)
+    initial_before = refiner.beta_estimator.mean()
+    from core.types import SETTLEMENT, EMPTY, RUIN, H, W
+
+    grid = np.full((H, W), EMPTY, dtype=int).tolist()
+    grid[5][5] = SETTLEMENT
+    grid[6][6] = SETTLEMENT
+    grid[7][7] = SETTLEMENT
+    obs = [
+        {
+            "vx": 0,
+            "vy": 0,
+            "vw": 15,
+            "vh": 15,
+            "grid": [
+                [
+                    RUIN if (x, y) in [(5, 5), (6, 6), (7, 7)] else EMPTY
+                    for x in range(15)
+                ]
+                for y in range(15)
+            ],
+        }
+    ]
+    updated = refiner.update(obs, grid)
+    assert updated.survival_rate < initial_before
+    assert updated.method == "observation_refined"
+
+
+def test_bayesian_refiner_blend_weight_range():
+    prior = RegimeEstimate(survival_rate=0.3, confidence=0.8, method="map_prior")
+    refiner = BayesianRefiner(prior)
+    w = refiner.blend_weight()
+    assert 0.0 <= w <= 1.0

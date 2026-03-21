@@ -15,7 +15,7 @@ from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
 
 from components.feature_lookup import load_cache, extract_seeds
-from components.regime_detection import classify_round_regime
+from components.regime_detection import BetaRegimeEstimator, classify_round_regime
 from core.grid import analyze_map
 
 
@@ -215,3 +215,54 @@ class MapPriorModel:
             feature_contributions=contributions,
             method="map_prior",
         )
+
+
+class BayesianRefiner:
+    """Bayesian observation updater wrapping BetaRegimeEstimator.
+
+    Initializes Beta prior from MapPriorModel output instead of
+    hardcoded mu_surv/mu_coll defaults.
+    """
+
+    def __init__(self, prior: RegimeEstimate):
+        self.prior = prior
+        concentration = max(1.0, prior.confidence * 10.0)
+        sr = max(0.01, min(0.99, prior.survival_rate))
+        alpha = sr * concentration
+        beta = (1.0 - sr) * concentration
+        self.beta_estimator = BetaRegimeEstimator(
+            mu_surv=0.40,
+            mu_coll=0.04,
+            alpha=alpha,
+            beta=beta,
+        )
+
+    def update(self, observations: list, initial_grid) -> RegimeEstimate:
+        """Update the Beta posterior from viewport observations.
+
+        Args:
+            observations: list of dicts with keys vx, vy, vw, vh, grid.
+            initial_grid: the round's initial grid (list-of-lists or ndarray).
+
+        Returns:
+            Updated RegimeEstimate with method="observation_refined".
+        """
+        for obs in observations:
+            self.beta_estimator.update_from_viewport(
+                obs["grid"],
+                initial_grid,
+                obs["vx"],
+                obs["vy"],
+                obs.get("vw", len(obs["grid"][0])),
+                obs.get("vh", len(obs["grid"])),
+            )
+        return RegimeEstimate(
+            survival_rate=self.beta_estimator.mean(),
+            confidence=min(1.0, self.prior.confidence + 0.1 * len(observations)),
+            feature_contributions=self.prior.feature_contributions,
+            method="observation_refined",
+        )
+
+    def blend_weight(self) -> float:
+        """Return the gamma-scaled blend weight from the Beta estimator."""
+        return self.beta_estimator.blend_weight()
