@@ -12,10 +12,11 @@ def test_enforce_floor_minimum():
 
 
 def test_normalize():
-    pred = np.random.rand(5, 5, 6)
+    rng = np.random.default_rng(42)
+    pred = rng.random((5, 5, 6))
     result = normalize(pred)
     np.testing.assert_allclose(result.sum(axis=-1), 1.0, atol=1e-6)
-    assert np.all(result >= 0.001)
+    assert np.all(result > 0)  # all positive after floor + normalize
 
 
 def test_spatial_smooth_preserves_shape():

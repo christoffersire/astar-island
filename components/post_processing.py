@@ -36,29 +36,10 @@ def enforce_floor(pred: np.ndarray, min_floor: float = 0.005,
 
 
 def normalize(pred: np.ndarray, min_prob: float = 0.001) -> np.ndarray:
-    """Floor + renormalize prediction array.
-
-    Applies iterative clamp-and-redistribute so renormalization never pushes
-    floored values back below min_prob.
-    """
-    result = pred.copy().astype(np.float64)
-    n_classes = result.shape[-1]
-    orig_shape = result.shape
-    flat = result.reshape(-1, n_classes)
-    for i in range(flat.shape[0]):
-        p = flat[i]
-        for _ in range(n_classes):
-            below = p < min_prob
-            if not below.any():
-                break
-            n_below = below.sum()
-            reserved = min_prob * n_below
-            free_mass = p[~below].sum()
-            if free_mass > 0:
-                p[~below] *= (1.0 - reserved) / free_mass
-            p[below] = min_prob
-        p /= p.sum()
-    return flat.reshape(orig_shape)
+    """Floor + renormalize prediction array."""
+    result = np.maximum(pred, min_prob)
+    result /= result.sum(axis=-1, keepdims=True)
+    return result
 
 
 def spatial_smooth(pred: np.ndarray, sigma: float = 0.3) -> np.ndarray:
