@@ -8,6 +8,7 @@ from core.types import SETTLEMENT, EMPTY, H, W, NUM_CLASSES, PredictionResult
     not __import__("os").path.exists("data/ground_truth/cache.json"),
     reason="No ground truth cache available"
 )
+@pytest.mark.slow
 def test_v5_predict_shape():
     from strategies.v5_bayesian import V5Strategy
     s = V5Strategy()
