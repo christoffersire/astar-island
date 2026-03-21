@@ -220,8 +220,17 @@ class CellTransitionModel:
         include_rounds: list[str] | None = None,
         max_replays_per_seed: int = 10,
         xgb_params: dict | None = None,
+        entropy_weighted: bool = True,
     ) -> None:
         """Train the XGBoost model on replay data.
+
+        Uses two-pass training when *entropy_weighted* is True (default):
+
+        - **Pass 1:** Train normally with equal sample weights.
+        - **Pass 2:** Predict on training data, compute per-sample entropy
+          of the predicted distribution, and retrain with
+          ``sample_weight=entropy``.  This focuses the model on uncertain
+          (high-entropy) cells that dominate the competition scoring.
 
         Parameters
         ----------
@@ -233,6 +242,9 @@ class CellTransitionModel:
             Cap on replays loaded per seed directory (to limit memory).
         xgb_params : dict | None
             Override XGBoost constructor parameters.
+        entropy_weighted : bool
+            If True, perform two-pass training with entropy-based sample
+            weights.  Default True.
         """
         try:
             from xgboost import XGBClassifier
@@ -356,8 +368,30 @@ class CellTransitionModel:
         if xgb_params:
             default_params.update(xgb_params)
 
+        # Pass 1: Train with equal weights
         self.model = XGBClassifier(**default_params)
         self.model.fit(X, y)
+
+        if entropy_weighted and len(X) > 0:
+            # Pass 2: Compute entropy weights from first-pass predictions
+            probs = self.model.predict_proba(X)
+            # Entropy of predicted distribution per sample
+            log_probs = np.log(np.clip(probs, 1e-10, 1.0))
+            entropy = -np.sum(probs * log_probs, axis=1)
+            # Normalize weights to mean 1.0
+            weights = entropy / (entropy.mean() + 1e-10)
+            weights = np.clip(weights, 0.1, 10.0)  # prevent extreme weights
+
+            logger.info(
+                "Pass 2: retraining with entropy weights "
+                "(mean=%.3f, min=%.3f, max=%.3f)",
+                weights.mean(), weights.min(), weights.max(),
+            )
+
+            # Retrain with entropy weights
+            self.model = XGBClassifier(**default_params)
+            self.model.fit(X, y, sample_weight=weights)
+
         self.fitted = True
         logger.info("CellTransitionModel fitted successfully.")
 
