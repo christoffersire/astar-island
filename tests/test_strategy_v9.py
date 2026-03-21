@@ -66,7 +66,7 @@ class TestV9ReturnsPredictionResult:
 
     def test_v9_returns_prediction_result(self):
         """V9 predict returns PredictionResult with correct shapes, types, and distributions sum to 1."""
-        strategy = V9Strategy(cache_path="nonexistent/cache.json")
+        strategy = V9Strategy(cache_path="nonexistent/cache.json", replay_dir="nonexistent/replays")
         grid = _make_grid()
         n_seeds = 3
         initial_states = [{"grid": grid}] * n_seeds
@@ -104,7 +104,7 @@ class TestV9UsesContinuousRegime:
 
     def test_v9_uses_continuous_regime(self):
         """survival_rate_observed in result is a float (continuous), not a binary label."""
-        strategy = V9Strategy(cache_path="nonexistent/cache.json")
+        strategy = V9Strategy(cache_path="nonexistent/cache.json", replay_dir="nonexistent/replays")
         grid = _make_grid()
         initial_states = [{"grid": grid}]
 
@@ -133,7 +133,7 @@ class TestV9MetadataContainsRegimeInfo:
 
     def test_v9_metadata_contains_regime_info(self):
         """Metadata should contain confidence, map_prior_survival, refined_survival, etc."""
-        strategy = V9Strategy(cache_path="nonexistent/cache.json")
+        strategy = V9Strategy(cache_path="nonexistent/cache.json", replay_dir="nonexistent/replays")
         grid = _make_grid()
         initial_states = [{"grid": grid}]
 
@@ -163,3 +163,99 @@ class TestV9MetadataContainsRegimeInfo:
 
         # regime_detected should reflect the estimation method
         assert result.regime_detected is not None
+
+
+class TestV9MarkovBlend:
+    """Test that V9 integrates MarkovPredictor blend and reports weight in metadata."""
+
+    def test_v9_metadata_has_markov_weight(self):
+        """V9 should report markov blend weight in metadata."""
+        strategy = V9Strategy(
+            cache_path="nonexistent/cache.json",
+            replay_dir="nonexistent/replays",
+        )
+        grid = _make_grid()
+        initial_states = [{"grid": grid}, {"grid": grid}]
+
+        mock_estimator = _patched_strategy()
+
+        with patch(
+            "strategies.v9_continuous.ContinuousRegimeEstimator",
+            return_value=mock_estimator,
+        ):
+            result = strategy.predict(
+                "test-round-v9", initial_states, _mock_query_fn, budget=20
+            )
+
+        assert "markov_weight" in result.metadata
+
+    def test_v9_markov_weight_zero_when_no_replays(self):
+        """When no replay data exists, markov_weight should be 0."""
+        strategy = V9Strategy(
+            cache_path="nonexistent/cache.json",
+            replay_dir="nonexistent/replays",
+        )
+        grid = _make_grid()
+        initial_states = [{"grid": grid}]
+
+        mock_estimator = _patched_strategy()
+
+        with patch(
+            "strategies.v9_continuous.ContinuousRegimeEstimator",
+            return_value=mock_estimator,
+        ):
+            result = strategy.predict(
+                "test-round-v9", initial_states, _mock_query_fn, budget=20
+            )
+
+        assert result.metadata["markov_weight"] == 0.0
+
+    def test_v9_markov_weight_applied_when_replays_exist(self):
+        """When MarkovPredictor returns predictions, markov_weight should be > 0."""
+        strategy = V9Strategy(
+            cache_path="nonexistent/cache.json",
+            markov_weight=0.25,
+        )
+        grid = _make_grid()
+        initial_states = [{"grid": grid}]
+
+        mock_estimator = _patched_strategy()
+        mock_markov_pred = np.ones((H, W, NUM_CLASSES)) / NUM_CLASSES
+
+        mock_predictor = MagicMock()
+        mock_predictor.predict.return_value = mock_markov_pred
+
+        with patch(
+            "strategies.v9_continuous.ContinuousRegimeEstimator",
+            return_value=mock_estimator,
+        ), patch.object(
+            V9Strategy, "_load_training_data",
+            return_value=([], {"round-1": 0.5}),
+        ), patch(
+            "strategies.v9_continuous.os.path.exists",
+            return_value=True,
+        ), patch(
+            "strategies.v9_continuous.MarkovPredictor",
+            return_value=mock_predictor,
+        ):
+            result = strategy.predict(
+                "test-round-v9", initial_states, _mock_query_fn, budget=20
+            )
+
+        assert result.metadata["markov_weight"] == 0.25
+        mock_predictor.fit.assert_called_once()
+        mock_predictor.predict.assert_called_once()
+
+    def test_v9_markov_weight_configurable(self):
+        """markov_weight parameter should be configurable."""
+        strategy = V9Strategy(
+            cache_path="nonexistent/cache.json",
+            markov_weight=0.10,
+        )
+        assert strategy.markov_weight == 0.10
+
+        strategy2 = V9Strategy(
+            cache_path="nonexistent/cache.json",
+            markov_weight=0.0,
+        )
+        assert strategy2.markov_weight == 0.0

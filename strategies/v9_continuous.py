@@ -10,6 +10,7 @@ and Gaussian-kernel-weighted feature lookup. Key improvements over V3+:
 """
 from __future__ import annotations
 
+import os
 import numpy as np
 from collections import defaultdict
 
@@ -30,6 +31,11 @@ from components.regime_detection import (
 )
 from components.regime_estimator import ContinuousRegimeEstimator
 from components.post_processing import enforce_floor, normalize
+
+try:
+    from components.markov_predictor import MarkovPredictor
+except ImportError:
+    MarkovPredictor = None  # type: ignore[misc,assignment]
 
 # Static terrains that never change
 _STATIC_TERRAINS = frozenset({OCEAN, MOUNTAIN})
@@ -53,8 +59,10 @@ class V9Strategy(Strategy):
         "adaptive Bayesian observation updates."
     )
 
-    def __init__(self, **kwargs):
+    def __init__(self, bandwidth=0.10, markov_weight=0.25, **kwargs):
         super().__init__(**kwargs)
+        self.bandwidth = bandwidth
+        self.markov_weight = markov_weight
 
     def recommended_for(self, map_analysis: MapAnalysis) -> float:
         """High confidence for all maps - V9 is our best general approach."""
@@ -145,6 +153,34 @@ class V9Strategy(Strategy):
             prior = predict_feature_lookup(grid, lookup, baseline)
             adjusted_priors.append(prior)
 
+        # ── Phase 4b: Markov blend (if replay data available) ─────────────
+        actual_markov_weight = 0.0
+        try:
+            if MarkovPredictor is not None and os.path.exists(self.replay_dir) and self.markov_weight > 0:
+                predictor = MarkovPredictor()
+                # Use train_round_ids if set, otherwise use all available
+                # (current round already excluded from round_survivals keys)
+                include = self.train_round_ids
+                if include is None:
+                    include = list(round_survivals.keys()) if round_survivals else None
+
+                # Determine Markov regime from continuous estimate
+                markov_regime = "collapse" if est_surv < 0.15 else "survival"
+
+                predictor.fit(replay_dir=self.replay_dir, include_rounds=include)
+
+                for seed_idx in range(n_seeds):
+                    grid = initial_states[seed_idx]["grid"]
+                    markov_pred = predictor.predict(grid, regime=markov_regime)
+                    if markov_pred is not None:
+                        actual_markov_weight = self.markov_weight
+                        adjusted_priors[seed_idx] = (
+                            (1 - self.markov_weight) * adjusted_priors[seed_idx]
+                            + self.markov_weight * markov_pred
+                        )
+        except (ImportError, Exception):
+            pass  # Markov is optional — don't break if replays unavailable
+
         # ── Phase 5: Observation queries with score-weighted viewport placement ──
         remaining_budget = budget - queries_used
         if remaining_budget > 0 and n_seeds > 0:
@@ -214,6 +250,7 @@ class V9Strategy(Strategy):
                 "refined_survival": est_surv,
                 "n_detection_queries": n_detection,
                 "feature_contributions": map_estimate.feature_contributions,
+                "markov_weight": actual_markov_weight,
             },
         )
 
@@ -224,7 +261,6 @@ class V9Strategy(Strategy):
 
         Returns (seeds_list, round_survival_dict).
         """
-        import os
         if not os.path.exists(self.cache_path):
             return [], {}
 
