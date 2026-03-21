@@ -46,3 +46,32 @@ def test_strategy_diversity_analyzer_report():
     assert "strat_a" in report
     assert "PCA Analysis" in report
     assert "Recommendations" in report
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    not __import__("os").path.exists("data/ground_truth/cache.json"),
+    reason="No ground truth cache available"
+)
+def test_full_diversity_pipeline():
+    """Run diversity analysis across real strategies on ground truth data."""
+    from evaluation.diversity import StrategyDiversityAnalyzer
+    from strategies.v3_regime import V3Strategy
+    from strategies.spatial_smooth import SpatialSmoothStrategy
+
+    analyzer = StrategyDiversityAnalyzer()
+    analyzer.collect_predictions(
+        strategy_classes=[V3Strategy, SpatialSmoothStrategy],
+        n_folds=3,  # Quick: only 3 rounds
+    )
+
+    corr = analyzer.error_correlation_matrix()
+    assert corr.shape == (2, 2)
+
+    pca = analyzer.pca_analysis()
+    assert pca["n_effective_dimensions"] >= 1
+
+    report = analyzer.report()
+    assert "v3_regime" in report
+    assert "spatial_smooth" in report
+    print(report)
