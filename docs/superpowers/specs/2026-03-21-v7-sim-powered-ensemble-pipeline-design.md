@@ -699,11 +699,19 @@ class Observation:
     vh: int
     grid: list[list[int]]           # raw terrain codes
     seed_index: int = 0
+
+@dataclass
+class ScoredEnsemble:
+    scenarios: list[Scenario]
+    weights: np.ndarray             # posterior weights, shape (n_scenarios,)
+    effective_count: float          # 1/sum(w_k^2) — how many scenarios are plausible
+    best_idx: int                   # index of highest-weight scenario
+    best_weight: float              # weight of dominant scenario
 ```
 
 ## Parallel Coding Architecture
 
-Six modules with zero cross-module code dependencies. They communicate through the `Scenario`, `Observation`, and `ScoredEnsemble` data structures.
+Six new modules with zero cross-module code dependencies (they depend on existing modules like `feature_predictor.py` and `local_sim_jax.py`, but not on each other). They communicate through the `Scenario`, `Observation`, and `ScoredEnsemble` data structures.
 
 ### Module Dependency Graph
 
@@ -729,7 +737,7 @@ All 5 non-orchestrator modules can be developed simultaneously by parallel agent
 | `jax_scenarios.py` | Initial grid, param sets | `list[Scenario]` | `local_sim_jax.py` |
 | `scenario_scorer.py` | Scenarios, observations | Posterior weights, effective count | None (pure math) |
 | `adaptive_planner.py` | Scenarios, weights, observed mask | Viewport coordinates | None (pure math) |
-| `ensemble_blender.py` | Scenarios, weights, observations | Final prediction `[40,40,6]` | `regime_adjust.py` (from main branch) |
+| `ensemble_blender.py` | Scenarios, weights, observations | Final prediction `[40,40,6]` | `regime_adjust.py` (from main branch). Also owns `compute_observed_regime_stats()` |
 | `pipeline_v7.py` | Round info from API | Submitted predictions | All above + API client |
 
 ### Shared Constants
@@ -768,12 +776,14 @@ Use existing viewport-masked, leave-one-round-out framework:
 
 ### Minimum Acceptance Criteria
 
-| Metric | v3 Baseline | v5 Baseline | v7 Minimum |
+| Metric | v3 Baseline (4-round CV) | v5 Baseline (8-round CV) | v7 Minimum |
 |---|---|---|---|
 | Mean score (all rounds) | 79.5 | 77.7 | >= 79.5 (match v3) |
-| Worst fold | TBD | 69.2 | >= 69.0 |
-| Collapse round | TBD | 69.2 | >= 69.0 |
-| Harsh survival (8e839974) | 83.0 | TBD | >= 80.0 |
+| Worst fold | 77.4 (R1, standard survival) | 69.2 (collapse) | >= 69.0 |
+| Collapse round (f1dac9a9) | 79.0 | 69.2 | >= 69.0 |
+| Harsh survival (8e839974) | 83.0 | ~79.8 (survival mean) | >= 80.0 |
+
+Note: v3 numbers are from commit `faebc03` 4-round cross-validation. v5 numbers are from 8-round viewport-masked backtest. First step of validation is running all three (v3, v5, v7) on the same 8-round framework for a fair comparison.
 
 ### Key Comparisons
 
