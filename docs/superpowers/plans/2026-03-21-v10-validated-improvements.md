@@ -816,6 +816,10 @@ Add to `components/markov_predictor.py` (after existing `fit` method):
 Run: `python -m pytest tests/test_markov_weighted.py -v`
 Expected: All 2 tests PASS
 
+**Performance notes for implementer:**
+- `fit_per_round` is expensive (~2 min for full dataset). Call it ONCE during V10 strategy init, NOT inside `predict()`. Per-round matrices are round-specific — the 2D kernel weights handle round exclusion per fold.
+- `predict_weighted` should cache `matrix_power(P, 50)` per context key (~96 unique keys) to avoid redundant computation across the ~1600 dynamic cells.
+
 - [ ] **Step 5: Run existing Markov tests for regression**
 
 Run: `python -m pytest tests/ -k markov -v`
@@ -1124,7 +1128,7 @@ print(f'Floor delta: {r10_floors.overall_mean - r9.overall_mean:+.2f} (expect ~+
 "
 ```
 
-Expected: V10 should score ≥ +3.57 pts higher than V9 (from class-aware floors alone). The 2D kernel and Markov weight may add more.
+Expected: V10 should score higher than V9. Note: the +3.57 floor improvement was measured on prior-only predictions (no observations). The end-to-end delta may be smaller because observations partially override the prior. The class-aware floor still helps for unobserved cells (~75% of the grid).
 
 If V10 scores lower than V9 + 3.57:
 - Check that class-aware floors are being applied (print CLASS_FLOORS in debug)
