@@ -34,6 +34,11 @@ def _all_strategy_classes() -> list[type[Strategy]]:
         classes.append(SpatialSmoothStrategy)
     except ImportError:
         pass
+    try:
+        from strategies.jax_neural import JaxNeuralStrategy
+        classes.append(JaxNeuralStrategy)
+    except ImportError:
+        pass
     return classes
 
 
