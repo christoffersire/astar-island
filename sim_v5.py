@@ -66,15 +66,16 @@ DEFAULT_HIDDEN = {
     # Defense growth
     "defense_growth": 0.023,
 
-    # Expansion
+    # Expansion (ramps up: ~5% years 0-4, ~10% years 5+)
     "expansion_rate": 0.10,
+    "expansion_ramp_years": 5,  # years to ramp from 50% to 100% of expansion_rate
 
     # Conquest
     "conquest_rate": 0.003,
     "conquest_range": 3,
 
     # Port development (rate per year for coastal settlements)
-    "port_rate": 0.045,
+    "port_rate": 0.038,  # calibrated: 3-4% per year
 }
 
 # ── Constants (stable across all rounds) ─────────────────────────────────────
@@ -203,8 +204,15 @@ def simulate_one(initial_grid, hidden, rng, years=50):
         alive = [s for s in settlements if s.alive]
         occupied = {(s.x, s.y) for s in alive}
 
+        # Expansion ramps up over first few years (5.3% → 10%)
+        ramp_years = h.get("expansion_ramp_years", 5)
+        if year < ramp_years:
+            exp_rate = h["expansion_rate"] * (0.5 + 0.5 * year / ramp_years)
+        else:
+            exp_rate = h["expansion_rate"]
+
         for s in alive:
-            if rng.random() >= h["expansion_rate"]:
+            if rng.random() >= exp_rate:
                 continue
 
             # Pick distance from empirical distribution
