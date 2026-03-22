@@ -935,9 +935,22 @@ def solve():
                     elif c in (PLAINS, EMPTY): ap += 1
                     elif c == MOUNTAIN: am += 1
             tc = {EMPTY:0, OCEAN:0, PLAINS:0, SETTLEMENT:1, PORT:2, RUIN:3, FOREST:4, MOUNTAIN:5}.get(t, 0)
-            return [tc, as_, af, ap, am, 1 if ao > 0 else 0,
-                    min(int(dm[y, x]), 10), min(cm[y, x], 10),
+            coastal = 1 if ao > 0 else 0
+            dist = min(int(dm[y, x]), 10)
+            clust = min(cm[y, x], 10)
+            base = [tc, as_, af, ap, am, coastal, dist, clust,
                     n_s, n_f, surv_rate, exp_rate]
+            # Interaction terms: capture regime-feature interactions
+            interactions = [
+                as_ * surv_rate,    # settlement density × survival
+                af * surv_rate,     # forest neighbors × survival
+                dist * exp_rate,    # distance × expansion
+                tc * surv_rate,     # terrain type × survival
+                clust * surv_rate,  # cluster size × survival
+                as_ * exp_rate,     # settlement neighbors × expansion
+                n_s * surv_rate,    # map density × survival
+            ]
+            return base + interactions
 
         # Compute GT regime rates for each training round
         round_gt_rates = {}
