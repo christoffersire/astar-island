@@ -285,6 +285,7 @@ class V10Strategy(Strategy):
                     )
 
             # Augmented Dirichlet update with cross-seed pooling for each seed
+            all_grids = [np.asarray(s["grid"]) for s in initial_states]
             for seed_idx in range(n_seeds):
                 grid = initial_states[seed_idx]["grid"]
                 adjusted_priors[seed_idx] = self._augmented_dirichlet_update(
@@ -296,6 +297,7 @@ class V10Strategy(Strategy):
                     lookup_counts,
                     seed_obs_counts,
                     seed_observed,
+                    all_grids,
                 )
 
         # ── Phase 5: Class-aware floor + normalize ────────────────────────
@@ -470,6 +472,7 @@ class V10Strategy(Strategy):
         lookup_counts: dict,
         all_seed_obs_counts: list[np.ndarray],
         all_seed_observed: list[np.ndarray],
+        all_grids: list[np.ndarray] | None = None,
     ) -> np.ndarray:
         """Dirichlet posterior update with cross-seed pooling augmentation.
 
@@ -481,7 +484,8 @@ class V10Strategy(Strategy):
            - Apply adaptive Dirichlet update with augmented counts
 
         CRITICAL: Only augment directly observed cells. Never apply pooled
-        data to unobserved cells.
+        data to unobserved cells. Each seed's feature keys must be computed
+        using that seed's own grid (not the current seed's grid).
         """
         grid = np.asarray(initial_grid)
         result = prior.copy()
@@ -492,6 +496,7 @@ class V10Strategy(Strategy):
             return result
 
         # Build cross-seed pool: for each feature key, sum obs from ALL seeds
+        # IMPORTANT: use each seed's own grid for feature key computation
         cross_pool: dict[tuple, np.ndarray] = defaultdict(
             lambda: np.zeros(NUM_CLASSES, dtype=np.float64)
         )
@@ -499,12 +504,13 @@ class V10Strategy(Strategy):
             for si in range(len(all_seed_obs_counts)):
                 si_observed = all_seed_observed[si]
                 si_counts = all_seed_obs_counts[si]
+                si_grid = all_grids[si] if all_grids is not None else grid
                 si_ys, si_xs = np.where(
-                    si_observed & ~np.isin(grid, list(_STATIC_TERRAINS))
+                    si_observed & ~np.isin(si_grid, list(_STATIC_TERRAINS))
                 )
                 for j in range(len(si_ys)):
                     sy, sx = si_ys[j], si_xs[j]
-                    key = extract_cell_features(sx, sy, grid)
+                    key = extract_cell_features(sx, sy, si_grid)
                     cross_pool[key] += si_counts[sy, sx]
 
         conf_factor = min(confidence, 1.0)
