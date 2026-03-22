@@ -897,7 +897,7 @@ def solve():
     print(f"\n{'=' * 60}")
     print(f"All {n_seeds} seeds submitted!")
     print(f"Queries used: {queries_used}/{total_budget}")
-    print(f"Regime: {regime}, Survival: {global_rates['survival_rate']:.3f}")
+    print(f"Survival: {global_rates['survival_rate']:.3f}")
     print("=" * 60)
 
 
