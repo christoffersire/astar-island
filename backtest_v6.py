@@ -29,6 +29,7 @@ from solve_v6 import (
     predict_v2_features, predict_markov, ensemble_predict,
     rescale_prediction_v6, bayesian_blend_observations,
     get_context_group, estimate_context_rates, estimate_global_rates,
+    detect_regime,
 )
 
 
@@ -200,34 +201,26 @@ def run_backtest(quick=False):
                 v5_final = blend_observations(v5_rescaled, obs, grid)
                 run_scores["v5_baseline"].append(weighted_kl_score(gt, v5_final))
 
-                # v6 rescale only (no obs blending)
-                ctx_rates = estimate_context_rates(obs, grid)
-                v6_rescaled = rescale_prediction_v6(base_pred, grid, ctx_rates, global_rates)
-                run_scores["v6_context_rescale"].append(weighted_kl_score(gt, v6_rescaled))
+                # v6 no-blend: ensemble + v5 rescale, no observation blending
+                regime_name, _ = detect_regime(obs, grid)
+                if regime_name == "uncertain":
+                    regime_name = "survival"
 
-                # v6 rescale + light Bayesian blend (ps=30)
                 if has_markov:
-                    ens_pred = ensemble_predict(grid, model_loo, regime="survival",
+                    ens_pred = ensemble_predict(grid, model_loo, regime=regime_name,
                                                 ensemble_alpha=0.7)
-                    ens_rescaled = rescale_prediction_v6(ens_pred, grid, ctx_rates, global_rates)
-                    ens_blended = bayesian_blend_observations(ens_rescaled, obs, grid,
-                                                              prior_strength=30.0)
-                    run_scores["v6_ensemble"].append(weighted_kl_score(gt, ens_blended))
                 else:
-                    v6_blended = bayesian_blend_observations(v6_rescaled, obs, grid,
-                                                             prior_strength=30.0)
-                    run_scores["v6_ensemble"].append(weighted_kl_score(gt, v6_blended))
+                    ens_pred = base_pred.copy()
+                ens_rescaled = rescale_prediction(ens_pred, grid, global_rates)
+                run_scores["v6_context_rescale"].append(weighted_kl_score(gt, ens_rescaled))
 
-                # v6 full (best combo)
-                if has_markov:
-                    full_pred = ensemble_predict(grid, model_loo, regime="survival",
-                                                 ensemble_alpha=0.7)
-                else:
-                    full_pred = base_pred.copy()
-                full_rescaled = rescale_prediction_v6(full_pred, grid, ctx_rates, global_rates)
-                full_final = bayesian_blend_observations(full_rescaled, obs, grid,
-                                                         prior_strength=30.0)
-                run_scores["v6_full"].append(weighted_kl_score(gt, full_final))
+                # v6 ensemble + v5 rescale + light Bayesian (ps=30)
+                ens_blended = bayesian_blend_observations(ens_rescaled, obs, grid,
+                                                          prior_strength=30.0)
+                run_scores["v6_ensemble"].append(weighted_kl_score(gt, ens_blended))
+
+                # v6 full = same as ensemble (best config)
+                run_scores["v6_full"].append(run_scores["v6_ensemble"][-1])
 
             for k in results:
                 avg = np.mean(run_scores[k])

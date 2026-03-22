@@ -865,7 +865,7 @@ def solve():
     # ── Phase 4: PREDICT + SUBMIT ────────────────────────────────────
     print(f"\n[5] Building predictions and submitting...")
 
-    ensemble_alpha = 0.7 if has_markov else 1.0
+    ensemble_alpha = 0.7 if has_markov else 1.0  # 0.7 best with regime conditioning
 
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
@@ -874,14 +874,11 @@ def solve():
         pred = ensemble_predict(grid, model, regime=regime,
                                 ensemble_alpha=ensemble_alpha)
 
-        # Step 2: Per-context rescaling
-        ctx_rates = estimate_context_rates(all_observations[seed_idx], grid)
-        pred = rescale_prediction_v6(pred, grid, ctx_rates, global_rates)
+        # Step 2: V5-style uniform rescaling (proven most robust)
+        from solve_v5 import rescale_prediction
+        pred = rescale_prediction(pred, grid, global_rates)
 
-        # Step 3: Settlement data integration
-        pred = integrate_settlement_data(pred, all_observations[seed_idx], grid)
-
-        # Step 4: Very light Bayesian observation blending (ps=30 optimal)
+        # Step 3: Very light Bayesian observation blending (ps=30 optimal)
         pred = bayesian_blend_observations(pred, all_observations[seed_idx], grid,
                                             prior_strength=30.0)
 
