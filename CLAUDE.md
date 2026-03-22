@@ -35,13 +35,13 @@
 
 ## Round Deployment Workflow
 
-**CRITICAL: Analyze first, submit once.** Only 5 submissions allowed (1 per seed). Resubmission is untested — treat every submit as final. Always use all 50 queries (+5.5 pts vs pure prior).
+**CRITICAL: Test before submitting.** Only 5 submissions (1 per seed), resubmission untested. Always use all 50 queries (+5.5 pts vs pure prior).
 
-1. **Analysis (first 5 min)**: Run `/analyze-round` for map matching and expected scores
-2. **Deploy V10 with budget=50** (5-15 min): Single submission, all queries used
-3. **Verify** submission succeeded for all 5 seeds
-4. **Hard deadline**: Always leave 5-min buffer before round close
-5. **Emergency (<5 min left)**: Deploy V10 immediately, skip analysis — even budget=0 scores ~77
+1. **Analyze all 5 seeds** (0-5 min): Fetch grids, run `/analyze-round`, find similar historical rounds
+2. **Backtest on similar rounds** (5-20 min): Compare V10 configs on GCP — pick the best for this map
+3. **Deploy winning config with budget=50** (20-30 min): Single submission after evidence-based config selection
+4. **Hard deadline**: Always leave 10-min buffer before round close
+5. **Emergency (<5 min left)**: Deploy V10 default immediately — even budget=0 scores ~77
 
 ### Pre-round analysis tool
 ```python

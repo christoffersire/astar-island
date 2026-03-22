@@ -3,57 +3,100 @@
 ## Workflow 1: New Round Active
 
 **Trigger:** Round appears on app.ainm.no, status = "active"
-**Time budget:** Rounds last ~160 min.
-**Goal:** Submit the best possible prediction using all 50 queries.
+**Time budget:** Rounds last ~160 min — use them for testing and optimization.
+**Goal:** Find the best config for THIS round's maps, then submit once with all 50 queries.
 
 ### Key Constraints
 
 - **5 submissions total** (1 per seed) — resubmission is untested, treat every submit as final
 - **50 queries** — always use all 50. Queries are worth +5.5 pts on average (measured via realistic backtest). The first 10 queries give +3.9 pts, queries 10→50 add another +1.7 pts. Never leave queries on the table.
 - **No safety-net deploys** — never submit early with intent to overwrite later
+- **Never submit before testing** — always backtest against similar rounds first
 
-### Phase A: Setup + Map Analysis (0-5 min)
+### Phase A: Fetch + Analyze All Seeds (0-5 min)
+
+**Why:** Understanding all 5 maps is free (no queries, no submissions) and drives every decision after this.
 
 1. Verify AINM_TOKEN is set
-2. Fetch round detail, budget, time remaining
-3. Run `/analyze-round` — map analysis, historical comparison, regime prediction
-4. Check per-seed map variance (settlement count, port count across all 5 seeds)
-5. Note regime confidence — V10 uses this internally for query allocation
+2. Fetch round detail — get all 5 initial grids, budget, time remaining
+3. Analyze each seed's map: settlement count, port count, coastal features, forests
+4. Check per-seed variance — are all seeds similar or is one an outlier?
+5. Run `/analyze-round` — finds similar historical rounds, predicts regime, estimates expected score
 
-### Phase B: Deploy V10 with Full Budget (5-15 min)
+### Phase B: Backtest on Similar Rounds (5-20 min)
 
-**Why:** V10 internally handles all query allocation — detection queries on seed 0, then observation queries across all seeds. Always use budget=50.
+**Why:** The round's maps tell us which historical rounds are most similar. Backtesting V10 (and config variants) on those similar rounds tells us which config will perform best on THIS round. This is the most valuable use of the 160-min window.
+
+1. Extract map features from the active round's seed 0 grid
+2. Find similar historical rounds (`filter_similar_rounds` with the round's map features)
+3. **Deploy a GCP VM** and run map-matched backtests:
+   - V10 default config on similar rounds
+   - V10 with wider bandwidth (0.15) — better for novel/uncertain maps
+   - V10 with narrower bandwidth (0.07) — better for well-matched maps
+   - V10 with different Markov weights — if similar rounds are high-variance
+4. Compare scores on the similar-round subset
+5. Pick the config that scores best
+
+```python
+# Map-matched backtest example
+from evaluation.backtest import backtest_strategy_realistic
+from strategies.v10_validated import V10Strategy
+
+# Extract features from the active round's grid
+target_features = {"n_settlements": 12, "n_ports": 3}  # from Phase A
+
+# Backtest only on similar rounds
+result = backtest_strategy_realistic(
+    V10Strategy,
+    similar_to=target_features,
+    max_distance=10.0,
+    n_realizations=5,
+    budget=50,
+    bandwidth=(0.10, 0.05),  # try different values
+)
+```
+
+On a c2-standard-60 VM this takes seconds — run multiple configs in parallel.
+
+### Phase C: Deploy Best Config (20-30 min)
+
+**Why:** Now we have evidence for which config is best for this round. Submit with confidence.
 
 ```
 /deploy-round
 ```
 
-1. V10 runs the full pipeline: regime estimation → detection → feature lookup + Markov → observation queries → Dirichlet update → class-aware floors
-2. All 50 queries are used (V10 allocates ~4-6 for detection, ~8-9 per seed for observation)
-3. **This is the single submission — make it count**
+1. Configure V10 with the winning config from Phase B
+2. V10 runs the full pipeline with all 50 queries
+3. Review the prediction summary — check regime detected, confidence, per-seed stats
+4. **Confirm submission** — this is final
+5. Verify all 5 seeds submitted successfully
 
-### Phase C: Verify + Monitor (15+ min)
+### Phase D: Monitor + Use Remaining Time (30+ min)
 
-1. Confirm submission succeeded (check API response for all 5 seeds)
-2. Log metadata: regime detected, confidence, queries used
-3. If time remains: check experiment results on GCP, prepare for next round
+1. Log metadata: config used, regime detected, confidence, queries used, rationale
+2. If significant time remains:
+   - Farm replays from other completed rounds
+   - Check GCP experiment results
+   - Prepare for next round
 
 ### Decision Tree
 
 ```
 Round active?
-  ├─ <5 min remaining → Deploy V10 immediately, skip analysis
-  ├─ 5-30 min → Quick analysis (Phase A steps 1-3) → Deploy
-  └─ 30+ min → Full workflow A → B → C
+  ├─ <5 min remaining → Deploy V10 immediately, skip all analysis
+  ├─ 5-15 min → Quick map analysis (Phase A) → Deploy default config
+  ├─ 15-60 min → Phase A → quick local backtest → Deploy best config
+  └─ 60+ min → Full workflow A → B (GCP backtest) → C → D
 ```
 
 ### Hard Deadline Rule
 
-**Always leave a 5-min buffer before round close.** If analysis is still running at T-5 min, stop and deploy immediately with whatever information V10 has. A submission with queries is always better than no submission.
+**Always leave a 10-min buffer before round close.** Phase C (deploying + confirming) takes ~5 min, plus margin for errors. If backtesting is still running at T-10 min, stop and deploy with the best config you have so far.
 
 ### Lesson: R18
 
-R18 was missed because 25 min were spent analyzing with only 30 min remaining. The fix is not "submit blindly early" — it's time-boxing analysis and never cutting into the submission window.
+R18 was missed because 25 min were spent analyzing with only 30 min remaining. The fix is not "submit blindly early" — it's time-boxing each phase and never cutting into the submission window.
 
 ---
 
