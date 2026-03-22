@@ -872,21 +872,58 @@ def solve():
     near_lookup = build_feature_lookup_v2(nearest_seeds)
     near_baseline = build_terrain_baseline(nearest_seeds)
 
-    # ── Phase 4: PREDICT + SUBMIT ────────────────────────────────────
-    print(f"\n[5] Building predictions and submitting...")
+    # ── Phase 4: Key-level Bayesian update from observations ─────────
+    print(f"\n[5] Updating feature lookup from observations...")
 
+    from feature_predictor_v2 import extract_features_v2 as _ext_v2
+    from feature_predictor_v2 import compute_settlement_distance as _comp_sd
+    from feature_predictor_v2 import compute_settlement_clusters as _comp_cl
     from solve_v5 import rescale_prediction
+
+    # Pool observations across all seeds to build per-key empirical updates
+    key_obs_counts = defaultdict(lambda: np.zeros(NUM_CLASSES))
+    key_obs_n = defaultdict(int)
+    for seed_idx in range(n_seeds):
+        grid = initial_states[seed_idx]["grid"]
+        dm = _comp_sd(grid)
+        cm = _comp_cl(grid)
+        for obs in all_observations[seed_idx]:
+            vx, vy = obs["vx"], obs["vy"]
+            for dy, row in enumerate(obs["grid"]):
+                for dx, cell in enumerate(row):
+                    y, x = vy + dy, vx + dx
+                    if y >= H or x >= W:
+                        continue
+                    if grid[y][x] in (OCEAN, MOUNTAIN):
+                        continue
+                    key = _ext_v2(x, y, grid, dm, cm)
+                    key_obs_counts[key][map_to_class(cell)] += 1
+                    key_obs_n[key] += 1
+
+    # Update lookup at key level (ps=80: very light, preserves model prior)
+    updated_lookup = dict(near_lookup)
+    n_updated = 0
+    for key in key_obs_counts:
+        if key not in near_lookup or key_obs_n[key] < 2:
+            continue
+        alpha = near_lookup[key] * 80.0 + key_obs_counts[key]
+        updated_lookup[key] = alpha / alpha.sum()
+        n_updated += 1
+    print(f"    Updated {n_updated}/{len(near_lookup)} feature keys from observations")
+
+    # ── Phase 5: PREDICT + SUBMIT ────────────────────────────────────
+    print(f"\n[6] Building predictions and submitting...")
 
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
 
-        # Step 1: Nearest-round feature prediction (no Markov — it hurts with near matching)
-        pred = predict_v2_features(grid, near_lookup, near_baseline)
+        # Step 1: Nearest-round feature prediction with key-level updates
+        pred = predict_v2_features(grid, updated_lookup, near_baseline)
 
         # Step 2: V5-style uniform rescaling
         pred = rescale_prediction(pred, grid, global_rates)
 
-        # Step 3: Very light Bayesian observation blending (ps=30)
+        # Step 3: Cell-level Bayesian observation blending (ps=30)
         pred = bayesian_blend_observations(pred, all_observations[seed_idx], grid,
                                             prior_strength=30.0)
 
