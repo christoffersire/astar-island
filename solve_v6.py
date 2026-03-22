@@ -23,7 +23,7 @@ import requests
 from collections import defaultdict, deque
 
 NUM_CLASSES = 6
-MIN_PROB = 0.01
+MIN_PROB = 0.005  # lower floor = more confidence in strong predictions
 W, H = 40, 40
 
 OCEAN, PLAINS, EMPTY = 10, 11, 0
@@ -927,12 +927,22 @@ def solve():
         pred_base = normalize_pred(pred_base)
 
         # Step 2: Blended rescaling (50% rescaled + 50% unrescaled)
-        # Full rescaling hurts on outlier rounds; blending reduces tail risk
         pred_rescaled = rescale_prediction(pred_base.copy(), grid, global_rates)
         pred = 0.5 * pred_rescaled + 0.5 * pred_base
         pred = normalize_pred(pred)
 
-        # Step 3: Cell-level Bayesian observation blending (ps=30)
+        # Step 3: Light spatial smoothing (sigma=0.3, dynamic cells only)
+        from scipy.ndimage import gaussian_filter
+        grid_arr = np.array(grid)
+        for c in range(NUM_CLASSES):
+            smoothed = gaussian_filter(pred[:, :, c], sigma=0.3)
+            for y in range(H):
+                for x in range(W):
+                    if grid_arr[y, x] not in (OCEAN, MOUNTAIN):
+                        pred[y, x, c] = smoothed[y, x]
+        pred = normalize_pred(pred)
+
+        # Step 4: Cell-level Bayesian observation blending (ps=30)
         pred = bayesian_blend_observations(pred, all_observations[seed_idx], grid,
                                             prior_strength=30.0)
 

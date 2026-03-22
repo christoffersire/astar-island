@@ -247,8 +247,11 @@ def build_v2_model(replay_dir, gt_cache_path="data/ground_truth_cache.json",
                 sample_files = files[:20]
                 survival_rates = []
                 for fname in sample_files:
-                    with open(os.path.join(seed_path, fname)) as f:
-                        replay = json.load(f)
+                    try:
+                        with open(os.path.join(seed_path, fname)) as f:
+                            replay = json.load(f)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
                     final_grid = replay["frames"][-1]["grid"]
                     init_pos = set()
                     for y in range(H):
@@ -273,8 +276,11 @@ def build_v2_model(replay_dir, gt_cache_path="data/ground_truth_cache.json",
 
                 # Process all replay runs
                 for fname in files:
-                    with open(os.path.join(seed_path, fname)) as f:
-                        replay = json.load(f)
+                    try:
+                        with open(os.path.join(seed_path, fname)) as f:
+                            replay = json.load(f)
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        continue
 
                     frames = replay["frames"]
                     final_grid = frames[-1]["grid"]
