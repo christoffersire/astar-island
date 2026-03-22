@@ -988,7 +988,7 @@ def solve():
         Y_train = np.array(Y_train, dtype=np.float32)
         xgb_models = []
         for c in range(NUM_CLASSES):
-            m = XGBRegressor(n_estimators=150, max_depth=5, learning_rate=0.1,
+            m = XGBRegressor(n_estimators=250, max_depth=5, learning_rate=0.05,
                              subsample=0.8, verbosity=0)
             m.fit(X_train, Y_train[:, c])
             xgb_models.append(m)
