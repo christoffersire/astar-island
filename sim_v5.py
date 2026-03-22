@@ -66,8 +66,8 @@ DEFAULT_HIDDEN = {
     # Defense growth
     "defense_growth": 0.023,
 
-    # Expansion (ramps up: ~5% years 0-4, ~10% years 5+)
-    "expansion_rate": 0.10,
+    # Expansion (reduced from 0.10: ruin rebuilding also creates settlements)
+    "expansion_rate": 0.055,
     "expansion_ramp_years": 5,  # years to ramp from 50% to 100% of expansion_rate
 
     # Conquest
