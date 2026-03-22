@@ -1064,15 +1064,14 @@ def solve():
             pred_xgb = rescale_prediction(pred_xgb, grid, global_rates)
             pred_xgb = normalize_pred(pred_xgb)
 
-            # Adaptive blend: more XGBoost when nearest-round match is poor
-            # Poor match → lookup is less reliable → trust XGBoost more
+            # Adaptive blend: more XGBoost for higher ceiling
             near_dist = dists[0][0]
             if near_dist < 0.05:
-                xgb_w = 0.40  # good match: trust lookup
+                xgb_w = 0.50  # good match: balanced
             elif near_dist < 0.10:
-                xgb_w = 0.50  # moderate: balanced
+                xgb_w = 0.60  # moderate: lean XGBoost for ceiling
             else:
-                xgb_w = 0.65  # poor match: trust regime-conditioned XGBoost
+                xgb_w = 0.70  # poor match: trust regime-conditioned XGBoost
             pred = (1 - xgb_w) * pred_lookup + xgb_w * pred_xgb
             pred = normalize_pred(pred)
         else:
