@@ -392,6 +392,11 @@ def process_round(round_id, replay_dir, output_dir, n_workers=1, max_replays=Non
     # Save A) transition matrices as npz
     _save_transitions(round_transitions, round_direct_counts, out_path)
 
+    # Save E) transitions_by_regime — regime-conditioned transition matrices
+    _save_transitions_by_regime(
+        round_id, replay_dir, out_path, all_parameters, n_workers, max_replays
+    )
+
     # Save C) parameters as JSON
     _save_parameters(all_parameters, out_path)
 
@@ -415,6 +420,14 @@ def _merge_seed_result(result, seed_name, out_path,
         year50_stack = np.stack(result["year50_grids"], axis=0)  # (n_replays, 40, 40)
         npy_path = os.path.join(out_path, f"{seed_name}_year50.npy")
         np.save(npy_path, year50_stack)
+
+        # Save D) avg_gt — averaged pseudo ground truth distribution
+        n_replays = year50_stack.shape[0]
+        avg_gt = np.zeros((H, W, NUM_CLASSES), dtype=np.float32)
+        for cls in range(NUM_CLASSES):
+            avg_gt[:, :, cls] = (year50_stack == cls).mean(axis=0)
+        avg_gt_path = os.path.join(out_path, f"avg_gt_{seed_name}.npy")
+        np.save(avg_gt_path, avg_gt)
 
     # Collect parameters
     all_parameters.extend(result["parameters"])
@@ -450,6 +463,74 @@ def _save_transitions(transitions, direct_counts, out_path):
     npz_path = os.path.join(out_path, "transitions.npz")
     np.savez_compressed(npz_path, **npz_data)
     print(f"  Saved {npz_path} ({len(transitions)} context keys)", flush=True)
+
+
+def _save_transitions_by_regime(round_id, replay_dir, out_path, all_parameters,
+                                n_workers=1, max_replays=None):
+    """Build and save regime-conditioned transition matrices.
+
+    Each replay is classified as "survival" (survival_rate > 0.10) or "collapse".
+    Transition keys are prefixed with the regime: "survival_{ctx}" or "collapse_{ctx}".
+    """
+    round_path = os.path.join(replay_dir, round_id)
+    seed_dirs = sorted(
+        d for d in os.listdir(round_path)
+        if d.startswith("seed_") and os.path.isdir(os.path.join(round_path, d))
+    )
+
+    regime_transitions = defaultdict(lambda: np.zeros((NUM_CLASSES, NUM_CLASSES)))
+    param_idx = 0
+
+    for sd in seed_dirs:
+        seed_path = os.path.join(round_path, sd)
+        replay_files = sorted(f for f in os.listdir(seed_path) if f.endswith(".json"))
+        if max_replays is not None:
+            replay_files = replay_files[:max_replays]
+
+        for fname in replay_files:
+            fpath = os.path.join(seed_path, fname)
+            try:
+                with open(fpath) as f:
+                    replay = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                param_idx += 1
+                continue
+
+            if not replay.get("frames") or len(replay["frames"]) < 2:
+                param_idx += 1
+                continue
+
+            # Determine regime from parameters
+            if param_idx < len(all_parameters) and all_parameters[param_idx]["survival_rate"] is not None:
+                survival_rate = all_parameters[param_idx]["survival_rate"]
+            else:
+                # Compute inline if params not available
+                params = extract_parameters_from_replay(replay)
+                survival_rate = params["survival_rate"] or 0.0
+
+            regime = "survival" if survival_rate > 0.10 else "collapse"
+            param_idx += 1
+
+            # Extract transitions and prefix with regime
+            trans, _ = extract_transitions_from_replay(replay)
+            for ctx, counts in trans.items():
+                regime_key = (regime,) + ctx
+                regime_transitions[regime_key] += counts
+
+    # Save as npz with regime-prefixed keys
+    npz_data = {}
+    for regime_ctx, counts in sorted(regime_transitions.items()):
+        regime = regime_ctx[0]
+        ctx = regime_ctx[1:]
+        key_str = f"{regime}_{_ctx_key_to_str(ctx)}"
+        npz_data[key_str] = counts
+
+    npz_path = os.path.join(out_path, "transitions_by_regime.npz")
+    np.savez_compressed(npz_path, **npz_data)
+    n_survival = sum(1 for k in regime_transitions if k[0] == "survival")
+    n_collapse = sum(1 for k in regime_transitions if k[0] == "collapse")
+    print(f"  Saved {npz_path} (survival: {n_survival}, collapse: {n_collapse} keys)",
+          flush=True)
 
 
 def _save_parameters(all_parameters, out_path):
@@ -533,6 +614,37 @@ def load_year50_grids(round_id, preprocessed_dir="data/preprocessed"):
             seed_name = fname.replace("_year50.npy", "")
             grids[seed_name] = np.load(os.path.join(round_dir, fname))
     return grids
+
+
+def load_avg_gt(round_id, seed_index, preprocessed_dir="data/preprocessed"):
+    """Load averaged pseudo ground truth for one seed.
+
+    Returns:
+        (40, 40, 6) float32 ndarray — probability distribution per cell.
+    """
+    path = os.path.join(preprocessed_dir, round_id, f"avg_gt_seed_{seed_index}.npy")
+    return np.load(path)
+
+
+def load_transitions_by_regime(round_id, preprocessed_dir="data/preprocessed"):
+    """Load regime-conditioned transition matrices for one round.
+
+    Returns:
+        dict { ("survival"|"collapse", terrain_cls, settl, forest, coastal): (6,6) ndarray }
+    """
+    npz_path = os.path.join(preprocessed_dir, round_id, "transitions_by_regime.npz")
+    data = np.load(npz_path)
+
+    result = {}
+    for key in data.files:
+        # Key format: "survival_1_0_2_1" or "collapse_0_1_0_0"
+        parts = key.split("_", 1)
+        regime = parts[0]
+        ctx = _str_to_ctx_key(parts[1])
+        result[(regime,) + ctx] = data[key]
+
+    data.close()
+    return result
 
 
 def load_parameters(round_id, preprocessed_dir="data/preprocessed"):
