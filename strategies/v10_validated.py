@@ -69,7 +69,7 @@ class V10Strategy(Strategy):
         markov_base=0.15,
         markov_uncertainty_bonus=0.20,
         regime_dims=2,
-        cross_seed_weight=0.5,
+        cross_seed_weight=0.25,
         tune_hyperparams=False,
         **kwargs,
     ):
