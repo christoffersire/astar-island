@@ -56,7 +56,7 @@ Sweeps 576 configs × similar rounds × 5 realizations on 58 cores.
 
 **Option 3: Emergency — no GCP available**
 
-If you can't deploy a VM (network issues, etc.), use the default V10 config. It scores 82.95 on average — not optimal for this specific map, but solid.
+If you can't deploy a VM (network issues, etc.), use the default V10 config. It scores 83.55 on average — not optimal for this specific map, but solid.
 
 ### Phase C: Deploy Winning Config (15-25 min)
 
@@ -253,7 +253,7 @@ Run this checklist in order. **Do the first thing that triggers:**
    # Upload: gsutil cp results/config_db.json gs://astar-island-data/experiments/config_db.json
    ```
 3. Check if the global best config changed — if so, update V10 defaults
-4. Compare to current best (82.95 realistic baseline)
+4. Compare to current best (83.55 realistic baseline)
 5. If improvement found, update V10 defaults and commit
 
 ### Track B: New Component Development
@@ -319,7 +319,7 @@ Run this checklist in order. **Do the first thing that triggers:**
 ### Step 4: Validation Gate
 
 **Must clear ALL of these (use realistic backtest, not standard):**
-- [ ] Realistic backtest mean > V10 baseline (82.95 as of 2026-03-22)
+- [ ] Realistic backtest mean > V10 baseline (83.55 as of 2026-03-22)
 - [ ] Worst fold not significantly worse than V10 (>50)
 - [ ] Improvement on both survival AND collapse rounds
 - [ ] No regression on any round > 5 pts (natural variance is ~3 pts per round)

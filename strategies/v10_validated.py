@@ -66,10 +66,10 @@ class V10Strategy(Strategy):
     def __init__(
         self,
         bandwidth=(0.10, 0.05),
-        markov_base=0.15,
-        markov_uncertainty_bonus=0.20,
-        regime_dims=2,
-        cross_seed_weight=0.25,
+        markov_base=0.00,
+        markov_uncertainty_bonus=0.00,
+        regime_dims=1,
+        cross_seed_weight=0.10,
         tune_hyperparams=False,
         **kwargs,
     ):

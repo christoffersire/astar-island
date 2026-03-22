@@ -2,11 +2,12 @@
 
 ## Current Best Strategy
 
-**V10** (`strategies/v10_validated.py`) — realistic backtest mean 82.95 (budget=50), standard 84.5, live scores 86.9 (R21).
-- Class-aware floors, cross-seed pooling (csw=0.25), 1D regime kernel (bw=0.10)
-- 2D regime kernel has zero effect — keep regime_dims=1
+**V10** (`strategies/v10_validated.py`) — realistic backtest mean 83.55 (budget=50), live scores 86.9 (R21).
+- Cross-seed pooling (csw=0.10), 1D regime kernel (bw=0.10), no Markov blend (mb=0, mub=0)
+- Defaults tuned via 40K-task config sweep (576 configs × 14 rounds × 5 realizations)
 - Query value: +5.5 pts (budget=0→50), +3.9 pts from first 10 queries alone
 - Pure prior (budget=0) scores ~77.4 — always use all 50 queries
+- Per-round optimal configs vary significantly — use `gcp/round_optimizer.py` at round time
 
 ## Data Pipeline
 
