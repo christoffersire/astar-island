@@ -914,37 +914,128 @@ def solve():
         n_updated += 1
     print(f"    Updated {n_updated}/{len(near_lookup)} feature keys from observations")
 
-    # ── Phase 5: PREDICT + SUBMIT ────────────────────────────────────
-    print(f"\n[6] Building predictions and submitting...")
+    # ── Phase 5: Train XGBoost per-cell model on nearest rounds ────
+    print(f"\n[6] Training XGBoost per-cell model...")
+
+    try:
+        from xgboost import XGBRegressor
+        from feature_predictor_v2 import compute_settlement_distance as _csd
+        from feature_predictor_v2 import compute_settlement_clusters as _ccl
+
+        def _cell_feats(x, y, ig, dm, cm, n_s, n_f):
+            t = ig[y][x]
+            as_ = af = ao = ap = am = 0
+            for dy, dx in [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]:
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < W and 0 <= ny < H:
+                    c = ig[ny][nx]
+                    if c in (SETTLEMENT, PORT): as_ += 1
+                    elif c == FOREST: af += 1
+                    elif c == OCEAN: ao += 1
+                    elif c in (PLAINS, EMPTY): ap += 1
+                    elif c == MOUNTAIN: am += 1
+            tc = {EMPTY:0, OCEAN:0, PLAINS:0, SETTLEMENT:1, PORT:2, RUIN:3, FOREST:4, MOUNTAIN:5}.get(t, 0)
+            return [tc, as_, af, ap, am, 1 if ao > 0 else 0,
+                    min(int(dm[y, x]), 10), min(cm[y, x], 10), n_s, n_f]
+
+        X_train = []
+        Y_train = []
+        for s in nearest_seeds:
+            sg = s["initial_grid"]
+            sgt = s["ground_truth"]
+            sdm = _csd(sg)
+            scm = _ccl(sg)
+            ns = sum(1 for y in range(H) for x in range(W) if sg[y][x] in (SETTLEMENT, PORT))
+            nf_ = sum(1 for y in range(H) for x in range(W) if sg[y][x] == FOREST)
+            for y in range(H):
+                for x in range(W):
+                    if sg[y][x] not in (OCEAN, MOUNTAIN):
+                        X_train.append(_cell_feats(x, y, sg, sdm, scm, ns, nf_))
+                        Y_train.append(sgt[y, x])
+
+        X_train = np.array(X_train, dtype=np.float32)
+        Y_train = np.array(Y_train, dtype=np.float32)
+        xgb_models = []
+        for c in range(NUM_CLASSES):
+            m = XGBRegressor(n_estimators=100, max_depth=4, learning_rate=0.1,
+                             subsample=0.8, verbosity=0)
+            m.fit(X_train, Y_train[:, c])
+            xgb_models.append(m)
+        has_xgb = True
+        print(f"    Trained on {len(X_train)} cells from {len(nearest_seeds)} seeds")
+    except Exception as e:
+        has_xgb = False
+        xgb_models = None
+        print(f"    XGBoost not available: {e}")
+
+    # ── Phase 6: PREDICT + SUBMIT ────────────────────────────────────
+    print(f"\n[7] Building predictions and submitting...")
+
+    from scipy.ndimage import gaussian_filter
 
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
 
-        # Step 1: Blend near-1 (20%) + near-5 (80%) feature predictions
+        # Step 1: Feature lookup prediction (near-1 + near-5 blend)
         pred_near1 = predict_v2_features(grid, near1_lookup, near_baseline)
         pred_near5 = predict_v2_features(grid, updated_lookup, near_baseline)
-        pred_base = 0.2 * pred_near1 + 0.8 * pred_near5
-        pred_base = normalize_pred(pred_base)
+        pred_lookup = 0.2 * pred_near1 + 0.8 * pred_near5
+        pred_lookup = normalize_pred(pred_lookup)
 
-        # Step 2: Blended rescaling (50% rescaled + 50% unrescaled)
-        pred_rescaled = rescale_prediction(pred_base.copy(), grid, global_rates)
-        pred = 0.5 * pred_rescaled + 0.5 * pred_base
-        pred = normalize_pred(pred)
+        # Step 2: Blended rescaling
+        pred_rescaled = rescale_prediction(pred_lookup.copy(), grid, global_rates)
+        pred_lookup = 0.5 * pred_rescaled + 0.5 * pred_lookup
+        pred_lookup = normalize_pred(pred_lookup)
 
-        # Step 3: Light spatial smoothing (sigma=0.3, dynamic cells only)
-        from scipy.ndimage import gaussian_filter
+        # Step 3: Spatial smoothing
         grid_arr = np.array(grid)
         for c in range(NUM_CLASSES):
-            smoothed = gaussian_filter(pred[:, :, c], sigma=0.3)
+            smoothed = gaussian_filter(pred_lookup[:, :, c], sigma=0.3)
             for y in range(H):
                 for x in range(W):
                     if grid_arr[y, x] not in (OCEAN, MOUNTAIN):
-                        pred[y, x, c] = smoothed[y, x]
-        pred = normalize_pred(pred)
+                        pred_lookup[y, x, c] = smoothed[y, x]
+        pred_lookup = normalize_pred(pred_lookup)
 
-        # Step 4: Cell-level Bayesian observation blending (ps=30)
-        pred = bayesian_blend_observations(pred, all_observations[seed_idx], grid,
-                                            prior_strength=30.0)
+        # Step 4: Bayesian observation blending
+        pred_lookup = bayesian_blend_observations(pred_lookup, all_observations[seed_idx],
+                                                   grid, prior_strength=30.0)
+
+        # Step 5: XGBoost ensemble (if available)
+        if has_xgb:
+            dm = _csd(grid)
+            cm = _ccl(grid)
+            ns = sum(1 for y in range(H) for x in range(W) if grid[y][x] in (SETTLEMENT, PORT))
+            nf_ = sum(1 for y in range(H) for x in range(W) if grid[y][x] == FOREST)
+            X_test = []
+            positions = []
+            for y in range(H):
+                for x in range(W):
+                    if grid[y][x] not in (OCEAN, MOUNTAIN):
+                        X_test.append(_cell_feats(x, y, grid, dm, cm, ns, nf_))
+                        positions.append((x, y))
+            X_test = np.array(X_test, dtype=np.float32)
+
+            pred_xgb = np.zeros((H, W, NUM_CLASSES))
+            for y in range(H):
+                for x in range(W):
+                    if grid[y][x] == OCEAN:
+                        pred_xgb[y, x, 0] = 1.0
+                    elif grid[y][x] == MOUNTAIN:
+                        pred_xgb[y, x, 5] = 1.0
+            for c in range(NUM_CLASSES):
+                pc = xgb_models[c].predict(X_test)
+                for i, (x, y) in enumerate(positions):
+                    pred_xgb[y, x, c] = max(0, pc[i])
+            pred_xgb = normalize_pred(pred_xgb)
+            pred_xgb = rescale_prediction(pred_xgb, grid, global_rates)
+            pred_xgb = normalize_pred(pred_xgb)
+
+            # Blend: 50% lookup pipeline + 50% XGBoost
+            pred = 0.5 * pred_lookup + 0.5 * pred_xgb
+            pred = normalize_pred(pred)
+        else:
+            pred = pred_lookup
 
         # Submit
         result = api_submit(round_id, seed_idx, pred)
