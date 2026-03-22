@@ -1031,8 +1031,8 @@ def solve():
             pred_xgb = rescale_prediction(pred_xgb, grid, global_rates)
             pred_xgb = normalize_pred(pred_xgb)
 
-            # Blend: 50% lookup pipeline + 50% XGBoost
-            pred = 0.5 * pred_lookup + 0.5 * pred_xgb
+            # Blend: 75% lookup + 25% XGBoost (optimal: keeps ceiling, protects floor)
+            pred = 0.75 * pred_lookup + 0.25 * pred_xgb
             pred = normalize_pred(pred)
         else:
             pred = pred_lookup
