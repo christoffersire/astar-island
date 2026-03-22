@@ -597,10 +597,13 @@ def rescale_prediction_v6(model_pred, initial_grid, context_rates, global_rates,
 # ── Settlement data integration ──────────────────────────────────────────────
 
 def integrate_settlement_data(pred, observations, initial_grid):
-    """Use settlement stats (pop/food/defense) to update predictions.
+    """Lightly adjust predictions based on settlement stats from API.
 
-    High-resource settlements are very likely alive → boost settlement prob.
-    Dead/missing settlements → boost ruin/forest/empty probs.
+    Settlement data is from a SINGLE stochastic run — treat it as weak
+    evidence, not ground truth. Only make small adjustments.
+
+    Key: a settlement being alive in one observation doesn't mean it always
+    survives. Use resource levels as a soft signal.
     """
     grid = np.array(initial_grid)
     result = pred.copy()
@@ -610,49 +613,37 @@ def integrate_settlement_data(pred, observations, initial_grid):
         if not settlements:
             continue
 
-        vx, vy = obs["vx"], obs["vy"]
-
         for s in settlements:
             sx, sy = s.get("x"), s.get("y")
-            if sx is None or sy is None:
-                continue
-            if sy >= H or sx >= W:
+            if sx is None or sy is None or sy >= H or sx >= W:
                 continue
 
             alive = s.get("alive", True)
             pop = s.get("population", 0.5)
             food = s.get("food", 0.3)
             defense = s.get("defense", 0.3)
+            has_port = s.get("has_port", False)
 
+            # Soft nudge (max 15% blend weight)
             if alive:
-                # Confidence in survival based on resources
-                resource_score = 0.3 * pop + 0.4 * food + 0.3 * defense
-                confidence = np.clip(0.3 + 0.5 * resource_score, 0.3, 0.8)
+                resource_score = min(1.0, 0.3 * pop + 0.4 * food + 0.3 * defense)
+                nudge_weight = 0.05 + 0.10 * resource_score  # 5-15%
 
-                # Boost settlement/port probability
-                has_port = s.get("has_port", False)
                 if has_port:
-                    settl_dist = np.array([0, 0, 1, 0, 0, 0], dtype=np.float64)
+                    target = np.array([0, 0.1, 0.9, 0, 0, 0], dtype=np.float64)
                 else:
-                    settl_dist = np.array([0, 1, 0, 0, 0, 0], dtype=np.float64)
-                settl_dist = np.maximum(settl_dist, MIN_PROB)
-                settl_dist /= settl_dist.sum()
+                    target = np.array([0, 0.9, 0.1, 0, 0, 0], dtype=np.float64)
+                target = np.maximum(target, MIN_PROB)
+                target /= target.sum()
 
-                result[sy, sx] = (1 - confidence) * result[sy, sx] + confidence * settl_dist
-
-                # Propagate to neighbors: higher survival → more likely expansion
-                for nx, ny in _neighbors(sx, sy):
-                    if grid[ny][nx] in (PLAINS, EMPTY, FOREST):
-                        boost = 0.05 * resource_score
-                        result[ny, nx, 1] += boost
-                        result[ny, nx, 2] += boost * 0.1
+                result[sy, sx] = (1 - nudge_weight) * result[sy, sx] + nudge_weight * target
             else:
-                # Dead settlement → boost death outcomes
-                death_dist = np.array([0.55, 0, 0, 0.10, 0.35, 0], dtype=np.float64)
-                death_dist = np.maximum(death_dist, MIN_PROB)
-                death_dist /= death_dist.sum()
-                confidence = 0.6
-                result[sy, sx] = (1 - confidence) * result[sy, sx] + confidence * death_dist
+                # Dead: light nudge toward death outcomes
+                nudge_weight = 0.10
+                target = np.array([0.50, 0, 0, 0.10, 0.40, 0], dtype=np.float64)
+                target = np.maximum(target, MIN_PROB)
+                target /= target.sum()
+                result[sy, sx] = (1 - nudge_weight) * result[sy, sx] + nudge_weight * target
 
     return normalize_pred(result)
 
@@ -865,7 +856,7 @@ def solve():
     # ── Phase 4: PREDICT + SUBMIT ────────────────────────────────────
     print(f"\n[5] Building predictions and submitting...")
 
-    ensemble_alpha = 0.7 if has_markov else 1.0  # 0.7 best with regime conditioning
+    ensemble_alpha = 0.85 if has_markov else 1.0  # 0.85 optimal with 19-round GT
 
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
