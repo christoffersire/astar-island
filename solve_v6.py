@@ -1013,24 +1013,10 @@ def solve():
         pred_lookup = 0.2 * pred_near1 + 0.8 * pred_near5
         pred_lookup = normalize_pred(pred_lookup)
 
-        # Step 2: Blended rescaling
+        # Step 2: Rescale lookup only (XGBoost has rates as features — don't double-count)
         pred_rescaled = rescale_prediction(pred_lookup.copy(), grid, global_rates)
         pred_lookup = 0.5 * pred_rescaled + 0.5 * pred_lookup
         pred_lookup = normalize_pred(pred_lookup)
-
-        # Step 3: Spatial smoothing
-        grid_arr = np.array(grid)
-        for c in range(NUM_CLASSES):
-            smoothed = gaussian_filter(pred_lookup[:, :, c], sigma=0.3)
-            for y in range(H):
-                for x in range(W):
-                    if grid_arr[y, x] not in (OCEAN, MOUNTAIN):
-                        pred_lookup[y, x, c] = smoothed[y, x]
-        pred_lookup = normalize_pred(pred_lookup)
-
-        # Step 4: Bayesian observation blending
-        pred_lookup = bayesian_blend_observations(pred_lookup, all_observations[seed_idx],
-                                                   grid, prior_strength=30.0)
 
         # Step 5: XGBoost ensemble (if available)
         if has_xgb:
@@ -1061,21 +1047,35 @@ def solve():
                 for i, (x, y) in enumerate(positions):
                     pred_xgb[y, x, c] = max(0, pc[i])
             pred_xgb = normalize_pred(pred_xgb)
-            pred_xgb = rescale_prediction(pred_xgb, grid, global_rates)
-            pred_xgb = normalize_pred(pred_xgb)
+            # NO rescaling on XGBoost — it already has rates as features
+            # (rescaling would double-count, per Torbjorn's finding)
 
             # Adaptive blend: more XGBoost for higher ceiling
             near_dist = dists[0][0]
             if near_dist < 0.05:
-                xgb_w = 0.50  # good match: balanced
+                xgb_w = 0.50
             elif near_dist < 0.10:
-                xgb_w = 0.60  # moderate: lean XGBoost for ceiling
+                xgb_w = 0.60
             else:
-                xgb_w = 0.70  # poor match: trust regime-conditioned XGBoost
+                xgb_w = 0.70
             pred = (1 - xgb_w) * pred_lookup + xgb_w * pred_xgb
             pred = normalize_pred(pred)
         else:
             pred = pred_lookup
+
+        # Step 6: Spatial smoothing + observation blend (applied ONCE on final pred)
+        from scipy.ndimage import gaussian_filter
+        grid_arr = np.array(grid)
+        for c in range(NUM_CLASSES):
+            smoothed = gaussian_filter(pred[:, :, c], sigma=0.3)
+            for y in range(H):
+                for x in range(W):
+                    if grid_arr[y, x] not in (OCEAN, MOUNTAIN):
+                        pred[y, x, c] = smoothed[y, x]
+        pred = normalize_pred(pred)
+
+        pred = bayesian_blend_observations(pred, all_observations[seed_idx],
+                                            grid, prior_strength=20.0)
 
         # Submit
         result = api_submit(round_id, seed_idx, pred)
