@@ -918,10 +918,13 @@ def solve():
         grid = initial_states[seed_idx]["grid"]
 
         # Step 1: Nearest-round feature prediction with key-level updates
-        pred = predict_v2_features(grid, updated_lookup, near_baseline)
+        pred_base = predict_v2_features(grid, updated_lookup, near_baseline)
 
-        # Step 2: V5-style uniform rescaling
-        pred = rescale_prediction(pred, grid, global_rates)
+        # Step 2: Blended rescaling (50% rescaled + 50% unrescaled)
+        # Full rescaling hurts on outlier rounds; blending reduces tail risk
+        pred_rescaled = rescale_prediction(pred_base.copy(), grid, global_rates)
+        pred = 0.5 * pred_rescaled + 0.5 * pred_base
+        pred = normalize_pred(pred)
 
         # Step 3: Cell-level Bayesian observation blending (ps=30)
         pred = bayesian_blend_observations(pred, all_observations[seed_idx], grid,

@@ -126,23 +126,33 @@ def extract_training_data(replay_dir, max_replays_per_seed=100):
                 continue  # need enough for distribution
 
             # Load initial grid from first replay
-            with open(files[0]) as f:
-                first = json.load(f)
-            ig = first["frames"][0]["grid"]
+            try:
+                with open(files[0]) as f:
+                    first = json.load(f)
+                ig = first["frames"][0]["grid"]
+            except (json.JSONDecodeError, KeyError, IndexError):
+                continue
             channels = grid_to_channels(ig)
 
             # Aggregate final frames into distribution
             counts = np.zeros((H, W, NUM_CLASSES), dtype=np.float32)
+            n_good = 0
             for fp in files:
-                with open(fp) as f:
-                    replay = json.load(f)
-                final = replay["frames"][-1]["grid"]
-                for y in range(H):
-                    for x in range(W):
-                        cls = TERRAIN_TO_CLASS.get(final[y][x], 0)
-                        counts[y, x, cls] += 1
+                try:
+                    with open(fp) as f:
+                        replay = json.load(f)
+                    final = replay["frames"][-1]["grid"]
+                    for y in range(H):
+                        for x in range(W):
+                            cls = TERRAIN_TO_CLASS.get(final[y][x], 0)
+                            counts[y, x, cls] += 1
+                    n_good += 1
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    continue
+            if n_good < 5:
+                continue
 
-            dist = counts / len(files)
+            dist = counts / n_good
             dist = np.maximum(dist, 0.005)
             dist /= dist.sum(axis=-1, keepdims=True)
 
