@@ -1,5 +1,85 @@
 # Astar Island — Project Instructions
 
+## Current Best Strategy
+
+**V10** (`strategies/v10_validated.py`) — mean 84.5, live scores 86.9 (R21), 86.9+ expected.
+- Class-aware floors, cross-seed pooling (csw=0.25), 1D regime kernel (bw=0.10)
+- 2D regime kernel has zero effect — keep regime_dims=1
+- Markov blend results pending
+
+## Data Pipeline
+
+### Ground Truth
+- **Official GT**: fetched from `GET /astar-island/analysis/{round_id}/{seed_idx}`
+- **Cache**: `data/ground_truth_cache.json` (19 rounds, 95 seeds)
+- **Refresh**: `python cache_ground_truth.py` (requires AINM_TOKEN)
+
+### Preprocessed Data (fast loading)
+- **GCS**: `gs://astar-island-data/preprocessed/{round_id}/`
+- **Local**: `data/preprocessed/{round_id}/`
+- **Contents per round**:
+  - `gt_seed_N.npy` — (40,40,6) official GT probability distributions
+  - `initial_grid_seed_N.npy` — (40,40) year-0 terrain grid
+  - `transitions.npz` — Markov transition matrices per context key
+  - `seed_N_year50.npy` — (n_replays,40,40) replay year-50 outcomes
+  - `parameters.json` — survival_rate + wealth_port per replay
+- **Regenerate**: `python gcp/preprocess_replays.py --all` on a VM with replays
+- **Size**: 26MB preprocessed vs 17GB raw JSON (800x compression)
+- Components auto-detect preprocessed data and use it when available
+
+### Raw Replays
+- **GCS**: `gs://astar-island-data/replays/` (17GB, 16.4k files)
+- **Local on VMs**: `data/replays/{round_id}/seed_{N}/replay_*.json`
+- Only needed for preprocessing — backtests should use preprocessed data
+
+## Round Deployment Workflow
+
+**CRITICAL: Deploy first, analyze second.** Never spend >5 min analyzing if window is closing.
+
+1. **Immediate (first 2 min)**: Deploy V10 with default config as safety net
+2. **Analysis (next 5 min)**: Run `RoundStrategizer.analyze(grid)` for map matching and expected scores
+3. **Detection (next 5 min)**: 1 query per seed to check survival rates across all seeds
+4. **Re-deploy (if needed)**: If analysis suggests different config, re-submit
+5. **Never wait for backtests** during a live round
+
+### Pre-round analysis tool
+```python
+from components.round_strategizer import RoundStrategizer
+rs = RoundStrategizer()
+rs.v10_scores = {...}  # from latest backtest
+analysis = rs.analyze(initial_grid)
+print(analysis.summary())
+```
+
+## Backtesting
+
+### Quick backtest (standard mock — fast)
+```python
+from evaluation.backtest import backtest_strategy
+from strategies.v10_validated import V10Strategy
+result = backtest_strategy(V10Strategy)
+```
+
+### Realistic backtest (competition-faithful)
+```python
+from evaluation.backtest import backtest_strategy_realistic
+result = backtest_strategy_realistic(V10Strategy, n_realizations=5)
+```
+Uses fixed year-50 realizations per seed — no noise averaging from repeated queries.
+
+### GCP backtests
+Run on existing VMs (reuse `astar-backtest` c2-standard-60). Never create many small VMs — parallelize within one large machine using ProcessPoolExecutor.
+
+## Compute Resources
+
+Unlimited GCP compute available. Project: `ai-nm26osl-1799`, zone: `europe-north1-b`.
+
+**Policy**: Reuse existing large VMs. Only create new VMs when truly needed. Use `c2-standard-60` for parallel workloads. Delete VMs when done to avoid cost.
+
+**Active VMs**: Check with `gcloud compute instances list --project=ai-nm26osl-1799`
+
+Deployment scripts are in `gcp/`.
+
 ## Architecture Decision Records (ADRs)
 
 Track significant architectural decisions in `docs/adr/` using the format:
@@ -21,5 +101,3 @@ Track significant architectural decisions in `docs/adr/` using the format:
   ## Consequences
   What becomes easier or more difficult because of this change?
   ```
-
-When making significant design decisions (new prediction strategies, pipeline architecture changes, regime detection approaches), create an ADR documenting the rationale.
