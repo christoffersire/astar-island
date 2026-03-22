@@ -914,15 +914,15 @@ def solve():
         n_updated += 1
     print(f"    Updated {n_updated}/{len(near_lookup)} feature keys from observations")
 
-    # ── Phase 5: Train XGBoost per-cell model on nearest rounds ────
-    print(f"\n[6] Training XGBoost per-cell model...")
+    # ── Phase 5: Train regime-conditioned XGBoost on ALL rounds ────
+    print(f"\n[6] Training regime-conditioned XGBoost...")
 
     try:
         from xgboost import XGBRegressor
         from feature_predictor_v2 import compute_settlement_distance as _csd
         from feature_predictor_v2 import compute_settlement_clusters as _ccl
 
-        def _cell_feats(x, y, ig, dm, cm, n_s, n_f):
+        def _cell_feats(x, y, ig, dm, cm, n_s, n_f, surv_rate, exp_rate):
             t = ig[y][x]
             as_ = af = ao = ap = am = 0
             for dy, dx in [(-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)]:
@@ -936,28 +936,46 @@ def solve():
                     elif c == MOUNTAIN: am += 1
             tc = {EMPTY:0, OCEAN:0, PLAINS:0, SETTLEMENT:1, PORT:2, RUIN:3, FOREST:4, MOUNTAIN:5}.get(t, 0)
             return [tc, as_, af, ap, am, 1 if ao > 0 else 0,
-                    min(int(dm[y, x]), 10), min(cm[y, x], 10), n_s, n_f]
+                    min(int(dm[y, x]), 10), min(cm[y, x], 10),
+                    n_s, n_f, surv_rate, exp_rate]
 
+        # Compute GT regime rates for each training round
+        round_gt_rates = {}
+        for rid in set(s["round_id"] for s in all_seeds):
+            rs = [s for s in all_seeds if s["round_id"] == rid]
+            sv = np.mean([np.mean([s["ground_truth"][y, x, 1] + s["ground_truth"][y, x, 2]
+                                    for y in range(H) for x in range(W)
+                                    if s["initial_grid"][y][x] in (SETTLEMENT, PORT)])
+                           for s in rs])
+            ex = np.mean([np.mean([s["ground_truth"][y, x, 1] + s["ground_truth"][y, x, 2]
+                                    for y in range(H) for x in range(W)
+                                    if s["initial_grid"][y][x] in (PLAINS, EMPTY)])
+                           for s in rs])
+            round_gt_rates[rid] = (sv, ex)
+
+        # Train on ALL seeds (not just near-5) with regime rates as features
         X_train = []
         Y_train = []
-        for s in nearest_seeds:
+        train_seeds = [s for s in all_seeds if s["round_id"] != round_id]
+        for s in train_seeds:
             sg = s["initial_grid"]
             sgt = s["ground_truth"]
             sdm = _csd(sg)
             scm = _ccl(sg)
             ns = sum(1 for y in range(H) for x in range(W) if sg[y][x] in (SETTLEMENT, PORT))
             nf_ = sum(1 for y in range(H) for x in range(W) if sg[y][x] == FOREST)
+            sv, ex = round_gt_rates[s["round_id"]]
             for y in range(H):
                 for x in range(W):
                     if sg[y][x] not in (OCEAN, MOUNTAIN):
-                        X_train.append(_cell_feats(x, y, sg, sdm, scm, ns, nf_))
+                        X_train.append(_cell_feats(x, y, sg, sdm, scm, ns, nf_, sv, ex))
                         Y_train.append(sgt[y, x])
 
         X_train = np.array(X_train, dtype=np.float32)
         Y_train = np.array(Y_train, dtype=np.float32)
         xgb_models = []
         for c in range(NUM_CLASSES):
-            m = XGBRegressor(n_estimators=100, max_depth=4, learning_rate=0.1,
+            m = XGBRegressor(n_estimators=150, max_depth=5, learning_rate=0.1,
                              subsample=0.8, verbosity=0)
             m.fit(X_train, Y_train[:, c])
             xgb_models.append(m)
@@ -1012,7 +1030,9 @@ def solve():
             for y in range(H):
                 for x in range(W):
                     if grid[y][x] not in (OCEAN, MOUNTAIN):
-                        X_test.append(_cell_feats(x, y, grid, dm, cm, ns, nf_))
+                        X_test.append(_cell_feats(x, y, grid, dm, cm, ns, nf_,
+                                                   global_rates["survival_rate"],
+                                                   global_rates["expansion_rate"]))
                         positions.append((x, y))
             X_test = np.array(X_test, dtype=np.float32)
 
@@ -1031,8 +1051,8 @@ def solve():
             pred_xgb = rescale_prediction(pred_xgb, grid, global_rates)
             pred_xgb = normalize_pred(pred_xgb)
 
-            # Blend: 75% lookup + 25% XGBoost (optimal: keeps ceiling, protects floor)
-            pred = 0.75 * pred_lookup + 0.25 * pred_xgb
+            # Blend: 65% lookup + 35% regime-XGBoost (raises both floor and ceiling)
+            pred = 0.65 * pred_lookup + 0.35 * pred_xgb
             pred = normalize_pred(pred)
         else:
             pred = pred_lookup
