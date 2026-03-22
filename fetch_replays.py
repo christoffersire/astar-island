@@ -26,9 +26,24 @@ import requests
 TOKEN = os.environ.get("AINM_TOKEN", "")
 BASE = "https://api.ainm.no"
 OUTPUT_DIR = os.path.join("data", "replays")
+GCS_BUCKET = os.environ.get("GCS_BUCKET", "astar-island-data")
 
 session = requests.Session()
 session.headers["Authorization"] = f"Bearer {TOKEN}"
+
+# Lazy-init GCS client for immediate uploads
+_gcs_bucket = None
+
+def _upload_to_gcs(local_path, gcs_path):
+    """Upload a file to GCS immediately. Lazy-inits the client."""
+    global _gcs_bucket
+    if _gcs_bucket is None:
+        from google.cloud import storage
+        project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+        client = storage.Client(project=project)
+        _gcs_bucket = client.bucket(GCS_BUCKET)
+    blob = _gcs_bucket.blob(gcs_path)
+    blob.upload_from_filename(local_path)
 
 
 def get_completed_rounds():
@@ -200,8 +215,16 @@ def main():
                 else:
                     sim_seed = replay.get("sim_seed", f"unknown_{existing + fetched}")
                     fname = f"replay_{sim_seed}.json"
-                    with open(os.path.join(seed_dir, fname), "w") as f:
+                    local_path = os.path.join(seed_dir, fname)
+                    with open(local_path, "w") as f:
                         json.dump(replay, f)
+                    # Upload to GCS immediately if --upload
+                    if args.upload:
+                        try:
+                            gcs_path = f"replays/{round_id}/seed_{seed_idx}/{fname}"
+                            _upload_to_gcs(local_path, gcs_path)
+                        except Exception:
+                            pass  # non-fatal, will retry in batch
                     fetched += 1
                     total_replays += 1
                     print(".", end="", flush=True)
