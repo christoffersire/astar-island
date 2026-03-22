@@ -22,60 +22,58 @@
 3. Analyze each seed's map: settlement count, port count, coastal features, forests
 4. Check per-seed variance — are all seeds similar or is one an outlier?
 5. Run `/analyze-round` — finds similar historical rounds, predicts regime, estimates expected score
+6. Record the map features: `n_settlements`, `n_ports`, `n_coastal` — needed for Phase B
 
-### Phase B: Backtest on Similar Rounds (5-20 min)
+### Phase B: Optimize Config via GCP (5-15 min)
 
-**Why:** The round's maps tell us which historical rounds are most similar. Backtesting V10 (and config variants) on those similar rounds tells us which config will perform best on THIS round. This is the most valuable use of the 160-min window.
+**Why:** Different maps benefit from different V10 configs. The round optimizer finds the best config for THIS round's maps using a two-layer approach: instant database lookup + live refinement sweep.
 
-1. Extract map features from the active round's seed 0 grid
-2. Find similar historical rounds (`filter_similar_rounds` with the round's map features)
-3. **Deploy a GCP VM** and run map-matched backtests:
-   - V10 default config on similar rounds
-   - V10 with wider bandwidth (0.15) — better for novel/uncertain maps
-   - V10 with narrower bandwidth (0.07) — better for well-matched maps
-   - V10 with different Markov weights — if similar rounds are high-variance
-4. Compare scores on the similar-round subset
-5. Pick the config that scores best
+**Option 1: Pre-computed config database exists (preferred — ~3 min total)**
 
-```python
-# Map-matched backtest example
-from evaluation.backtest import backtest_strategy_realistic
-from strategies.v10_validated import V10Strategy
+The config database (`gs://astar-island-data/experiments/config_db.json`) contains pre-computed scores for 576 V10 configs across all historical rounds. At round time, it filters to similar rounds and ranks configs instantly, then refines with a focused sweep.
 
-# Extract features from the active round's grid
-target_features = {"n_settlements": 12, "n_ports": 3}  # from Phase A
-
-# Backtest only on similar rounds
-result = backtest_strategy_realistic(
-    V10Strategy,
-    similar_to=target_features,
-    max_distance=10.0,
-    n_realizations=5,
-    budget=50,
-    bandwidth=(0.10, 0.05),  # try different values
-)
+```bash
+# Deploy round optimizer — does DB lookup + refinement sweep
+bash gcp/deploy_round_optimizer.sh <n_settlements> <n_ports> <n_coastal>
+# Example: bash gcp/deploy_round_optimizer.sh 12 3 5
 ```
 
-On a c2-standard-60 VM this takes seconds — run multiple configs in parallel.
+This spins up a c2-standard-60 VM, does:
+1. **Instant DB lookup** (<1s): filters 576 configs by similar-round weighted score
+2. **Refinement sweep** (~2 min): 625 fine-grained configs around the DB optimum, tested on similar rounds with 5 realizations on 58 cores
+3. **Outputs** `round_recommendation.json` with the exact V10 constructor args
 
-### Phase C: Deploy Best Config (20-30 min)
+**Option 2: No config database (full live sweep — ~5 min)**
 
-**Why:** Now we have evidence for which config is best for this round. Submit with confidence.
+If the database hasn't been pre-computed, the optimizer falls back to a full sweep:
 
+```bash
+# Same command — auto-detects whether DB exists
+bash gcp/deploy_round_optimizer.sh <n_settlements> <n_ports> <n_coastal>
 ```
-/deploy-round
-```
 
-1. Configure V10 with the winning config from Phase B
-2. V10 runs the full pipeline with all 50 queries
-3. Review the prediction summary — check regime detected, confidence, per-seed stats
-4. **Confirm submission** — this is final
-5. Verify all 5 seeds submitted successfully
+Sweeps 576 configs × similar rounds × 5 realizations on 58 cores.
 
-### Phase D: Monitor + Use Remaining Time (30+ min)
+**Option 3: Emergency — no GCP available**
 
-1. Log metadata: config used, regime detected, confidence, queries used, rationale
-2. If significant time remains:
+If you can't deploy a VM (network issues, etc.), use the default V10 config. It scores 82.95 on average — not optimal for this specific map, but solid.
+
+### Phase C: Deploy Winning Config (15-25 min)
+
+**Why:** Now we have evidence-backed config selection for this round. Submit with confidence.
+
+1. Download the recommendation: `gsutil cat gs://astar-island-data/experiments/round_recommendation.json`
+2. Configure V10 with the winning config parameters
+3. Run `/deploy-round` — V10 uses all 50 queries internally
+4. Review the prediction summary — check regime detected, confidence, per-seed stats
+5. **Confirm submission** — this is final
+6. Verify all 5 seeds submitted successfully
+
+### Phase D: Monitor + Use Remaining Time (25+ min)
+
+1. Log metadata: config used (and why), regime detected, confidence, queries used
+2. Delete the optimizer VM: `gcloud compute instances delete astar-round-opt --zone=europe-north1-b --project=ai-nm26osl-1799 --quiet`
+3. If significant time remains:
    - Farm replays from other completed rounds
    - Check GCP experiment results
    - Prepare for next round
@@ -84,19 +82,34 @@ On a c2-standard-60 VM this takes seconds — run multiple configs in parallel.
 
 ```
 Round active?
-  ├─ <5 min remaining → Deploy V10 immediately, skip all analysis
+  ├─ <5 min remaining → Deploy V10 default immediately, skip all analysis
   ├─ 5-15 min → Quick map analysis (Phase A) → Deploy default config
-  ├─ 15-60 min → Phase A → quick local backtest → Deploy best config
-  └─ 60+ min → Full workflow A → B (GCP backtest) → C → D
+  ├─ 15-30 min → Phase A → run optimizer without refinement (DB lookup only)
+  └─ 30+ min → Full workflow A → B (DB lookup + refinement) → C → D
 ```
 
 ### Hard Deadline Rule
 
-**Always leave a 10-min buffer before round close.** Phase C (deploying + confirming) takes ~5 min, plus margin for errors. If backtesting is still running at T-10 min, stop and deploy with the best config you have so far.
+**Always leave a 10-min buffer before round close.** Phase C (deploying + confirming) takes ~5 min, plus margin for errors. If the optimizer is still running at T-10 min, stop and deploy with the best config you have so far (DB lookup result, or default).
 
 ### Lesson: R18
 
 R18 was missed because 25 min were spent analyzing with only 30 min remaining. The fix is not "submit blindly early" — it's time-boxing each phase and never cutting into the submission window.
+
+### Pre-requisite: Config Database
+
+The config database should be pre-computed between rounds and refreshed whenever new GT data is added:
+
+```bash
+# Deploy across 5 VMs — 576 configs × all rounds × 5 realizations
+# Takes ~2 min on 290 cores, auto-deletes VMs when done
+bash gcp/deploy_config_db.sh 5
+
+# After all VMs finish, merge results locally:
+gsutil cp 'gs://astar-island-data/experiments/config_db_*.json' results/
+python gcp/precompute_config_db.py --merge results/config_db_*.json --output results/config_db.json
+gsutil cp results/config_db.json gs://astar-island-data/experiments/config_db.json
+```
 
 ---
 
@@ -233,14 +246,15 @@ Run this checklist in order. **Do the first thing that triggers:**
 **When:** After collecting new rounds/replays.
 
 1. Sync latest preprocessed data: `gsutil -m rsync -r gs://astar-island-data/preprocessed/ data/preprocessed/`
-2. Run focused sweep on GCP:
-   ```python
-   from evaluation.backtest import backtest_strategy_realistic
-   from strategies.v10_validated import V10Strategy
-   # Test specific configs...
+2. **Rebuild the config database** (includes new training data):
+   ```bash
+   bash gcp/deploy_config_db.sh 5  # 5 VMs, ~2 min, auto-deletes
+   # Merge: python gcp/precompute_config_db.py --merge results/config_db_*.json --output results/config_db.json
+   # Upload: gsutil cp results/config_db.json gs://astar-island-data/experiments/config_db.json
    ```
-3. Compare to current best (84.49 standard, ~82 realistic)
-4. If improvement found, update V10 defaults and commit
+3. Check if the global best config changed — if so, update V10 defaults
+4. Compare to current best (82.95 realistic baseline)
+5. If improvement found, update V10 defaults and commit
 
 ### Track B: New Component Development
 

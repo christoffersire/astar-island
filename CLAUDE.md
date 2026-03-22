@@ -37,11 +37,18 @@
 
 **CRITICAL: Test before submitting.** Only 5 submissions (1 per seed), resubmission untested. Always use all 50 queries (+5.5 pts vs pure prior).
 
-1. **Analyze all 5 seeds** (0-5 min): Fetch grids, run `/analyze-round`, find similar historical rounds
-2. **Backtest on similar rounds** (5-20 min): Compare V10 configs on GCP — pick the best for this map
-3. **Deploy winning config with budget=50** (20-30 min): Single submission after evidence-based config selection
+1. **Analyze all 5 seeds** (0-5 min): Fetch grids, run `/analyze-round`, record `n_settlements`, `n_ports`, `n_coastal`
+2. **Run round optimizer on GCP** (5-15 min): `bash gcp/deploy_round_optimizer.sh <settl> <ports> <coastal>` — DB lookup + refinement sweep finds best config for this map
+3. **Deploy winning config with budget=50** (15-25 min): Single submission after evidence-based config selection
 4. **Hard deadline**: Always leave 10-min buffer before round close
 5. **Emergency (<5 min left)**: Deploy V10 default immediately — even budget=0 scores ~77
+
+### Config Database
+Pre-computed config → performance mapping for instant round-time lookup. Refresh after adding new GT data:
+```bash
+bash gcp/deploy_config_db.sh 5   # 5 VMs, ~2 min, auto-deletes
+# Then merge: python gcp/precompute_config_db.py --merge results/config_db_*.json --output results/config_db.json
+```
 
 ### Pre-round analysis tool
 ```python
