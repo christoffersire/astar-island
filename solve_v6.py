@@ -816,31 +816,15 @@ def solve():
             print(f"    ({vx},{vy}) {vw}x{vh}: {alive}/{total_s} alive", flush=True)
             time.sleep(0.25)
 
-    # ── Phase 3: Detect regime + estimate rates ──────────────────────
-    print(f"\n[4] Detecting regime and estimating rates...")
+    # ── Phase 3: Estimate rates + nearest-round matching ───────────
+    print(f"\n[4] Estimating rates and finding nearest past rounds...")
 
-    # Pool observations for regime detection
-    all_obs_flat = []
-    for seed_idx in range(n_seeds):
-        all_obs_flat.extend(all_observations[seed_idx])
-
-    # Use first seed's grid for regime detection (all seeds share same initial layout)
-    regime, confidence = detect_regime(all_obs_flat, initial_states[0]["grid"])
-    print(f"    Regime: {regime} (confidence={confidence:.2f})")
-
-    # Estimate per-context rates (pooled across seeds)
-    pooled_context_rates = defaultdict(lambda: {"survived": 0, "total": 0})
+    # Pool observations across seeds for rate estimation
     pooled_global = {"n_surv": 0, "n_settl": 0, "n_exp": 0, "n_plains": 0}
 
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
-        ctx_rates = estimate_context_rates(all_observations[seed_idx], grid)
         glob_rates = estimate_global_rates(all_observations[seed_idx], grid)
-
-        for group, rate in ctx_rates.items():
-            # We need raw counts, not rates — recompute
-            pass
-
         pooled_global["n_surv"] += glob_rates["survival_rate"] * glob_rates["n_settlements"]
         pooled_global["n_settl"] += glob_rates["n_settlements"]
         pooled_global["n_exp"] += glob_rates["expansion_rate"] * glob_rates["n_plains"]
@@ -853,23 +837,56 @@ def solve():
     print(f"    Global survival: {global_rates['survival_rate']:.3f}")
     print(f"    Global expansion: {global_rates['expansion_rate']:.3f}")
 
+    # Find 5 nearest past rounds by observed rates
+    from feature_predictor import load_cache, extract_seeds, build_terrain_baseline
+    from feature_predictor_v2 import build_feature_lookup_v2
+
+    cache = load_cache()
+    all_seeds = extract_seeds(cache)
+    obs_sig = np.array([global_rates["survival_rate"], global_rates["expansion_rate"]])
+
+    # Compute signatures for each past round from GT
+    round_ids_gt = sorted(set(s["round_id"] for s in all_seeds))
+    round_sigs = {}
+    for rid in round_ids_gt:
+        rs = [s for s in all_seeds if s["round_id"] == rid]
+        surv = np.mean([np.mean([s["ground_truth"][y, x, 1] + s["ground_truth"][y, x, 2]
+                                  for y in range(H) for x in range(W)
+                                  if s["initial_grid"][y][x] in (SETTLEMENT, PORT)])
+                         for s in rs])
+        exp = np.mean([np.mean([s["ground_truth"][y, x, 1] + s["ground_truth"][y, x, 2]
+                                 for y in range(H) for x in range(W)
+                                 if s["initial_grid"][y][x] in (PLAINS, EMPTY)])
+                        for s in rs])
+        round_sigs[rid] = np.array([surv, exp])
+
+    dists = sorted([(np.linalg.norm(sig - obs_sig), rid)
+                     for rid, sig in round_sigs.items()])
+    nearest_5 = set(rid for _, rid in dists[:5])
+    nearest_seeds = [s for s in all_seeds if s["round_id"] in nearest_5]
+
+    print(f"    Nearest rounds: {[rid[:8] for _, rid in dists[:5]]}")
+    print(f"    Using {len(nearest_seeds)} seeds from nearest 5 rounds")
+
+    # Build regime-matched feature lookup
+    near_lookup = build_feature_lookup_v2(nearest_seeds)
+    near_baseline = build_terrain_baseline(nearest_seeds)
+
     # ── Phase 4: PREDICT + SUBMIT ────────────────────────────────────
     print(f"\n[5] Building predictions and submitting...")
 
-    ensemble_alpha = 0.85 if has_markov else 1.0  # 0.85 optimal with 19-round GT
+    from solve_v5 import rescale_prediction
 
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
 
-        # Step 1: Ensemble prediction (feature + Markov)
-        pred = ensemble_predict(grid, model, regime=regime,
-                                ensemble_alpha=ensemble_alpha)
+        # Step 1: Nearest-round feature prediction (no Markov — it hurts with near matching)
+        pred = predict_v2_features(grid, near_lookup, near_baseline)
 
-        # Step 2: V5-style uniform rescaling (proven most robust)
-        from solve_v5 import rescale_prediction
+        # Step 2: V5-style uniform rescaling
         pred = rescale_prediction(pred, grid, global_rates)
 
-        # Step 3: Very light Bayesian observation blending (ps=30 optimal)
+        # Step 3: Very light Bayesian observation blending (ps=30)
         pred = bayesian_blend_observations(pred, all_observations[seed_idx], grid,
                                             prior_strength=30.0)
 
