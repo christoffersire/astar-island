@@ -868,7 +868,10 @@ def solve():
     print(f"    Nearest rounds: {[rid[:8] for _, rid in dists[:5]]}")
     print(f"    Using {len(nearest_seeds)} seeds from nearest 5 rounds")
 
-    # Build regime-matched feature lookup
+    # Build regime-matched feature lookups (near-1 + near-5 blend)
+    nearest_1_seeds = [s for s in all_seeds if s["round_id"] == dists[0][1]]
+    near1_lookup = build_feature_lookup_v2(nearest_1_seeds)
+
     near_lookup = build_feature_lookup_v2(nearest_seeds)
     near_baseline = build_terrain_baseline(nearest_seeds)
 
@@ -917,8 +920,11 @@ def solve():
     for seed_idx in range(n_seeds):
         grid = initial_states[seed_idx]["grid"]
 
-        # Step 1: Nearest-round feature prediction with key-level updates
-        pred_base = predict_v2_features(grid, updated_lookup, near_baseline)
+        # Step 1: Blend near-1 (20%) + near-5 (80%) feature predictions
+        pred_near1 = predict_v2_features(grid, near1_lookup, near_baseline)
+        pred_near5 = predict_v2_features(grid, updated_lookup, near_baseline)
+        pred_base = 0.2 * pred_near1 + 0.8 * pred_near5
+        pred_base = normalize_pred(pred_base)
 
         # Step 2: Blended rescaling (50% rescaled + 50% unrescaled)
         # Full rescaling hurts on outlier rounds; blending reduces tail risk
