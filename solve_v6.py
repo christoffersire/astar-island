@@ -1,0 +1,904 @@
+#!/usr/bin/env python3
+"""
+Solver v6 — replay-powered ensemble with local rescaling + settlement data.
+
+Improvements over v5:
+1. Combined GT + replay v2 feature model (fills sparse bins from 2000+ replays)
+2. Markov transition predictor (uncorrelated signal from frame-by-frame dynamics)
+3. Per-context-group rescaling (isolated vs clustered, coastal vs inland)
+4. Settlement data integration (pop/food/defense → survival confidence)
+5. Bayesian observation blending (Dirichlet-Categorical conjugate update)
+6. Targeted viewport selection (model entropy on dynamic cells)
+
+Usage:
+  python solve_v6.py                  # run against active round
+  python solve_v6.py --backtest       # LOO backtest mode
+"""
+
+import json
+import os
+import time
+import numpy as np
+import requests
+from collections import defaultdict, deque
+
+NUM_CLASSES = 6
+MIN_PROB = 0.01
+W, H = 40, 40
+
+OCEAN, PLAINS, EMPTY = 10, 11, 0
+SETTLEMENT, PORT, RUIN, FOREST, MOUNTAIN = 1, 2, 3, 4, 5
+
+TERRAIN_TO_CLASS = {}
+for _t in (EMPTY, OCEAN, PLAINS):
+    TERRAIN_TO_CLASS[_t] = 0
+for _t, _c in [(SETTLEMENT, 1), (PORT, 2), (RUIN, 3), (FOREST, 4), (MOUNTAIN, 5)]:
+    TERRAIN_TO_CLASS[_t] = _c
+
+_DIRS8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+TOKEN = os.environ.get("AINM_TOKEN", "")
+BASE = "https://api.ainm.no"
+
+session = requests.Session()
+session.headers["Authorization"] = f"Bearer {TOKEN}"
+
+
+def _neighbors(x, y):
+    for dy, dx in _DIRS8:
+        nx, ny = x + dx, y + dy
+        if 0 <= nx < W and 0 <= ny < H:
+            yield nx, ny
+
+
+def map_to_class(v):
+    if v in (EMPTY, OCEAN, PLAINS):
+        return 0
+    return {SETTLEMENT: 1, PORT: 2, RUIN: 3, FOREST: 4, MOUNTAIN: 5}.get(v, 0)
+
+
+def normalize_pred(pred):
+    pred = np.maximum(pred, MIN_PROB)
+    pred /= pred.sum(axis=-1, keepdims=True)
+    return pred
+
+
+# ── API helpers ──────────────────────────────────────────────────────────────
+
+def get_active_round():
+    resp = session.get(f"{BASE}/astar-island/rounds")
+    resp.raise_for_status()
+    for r in resp.json():
+        if r.get("status") == "active":
+            return r
+    raise RuntimeError("No active round")
+
+
+def get_round_detail(round_id):
+    resp = session.get(f"{BASE}/astar-island/rounds/{round_id}")
+    resp.raise_for_status()
+    return resp.json()
+
+
+def get_budget():
+    resp = session.get(f"{BASE}/astar-island/budget")
+    resp.raise_for_status()
+    return resp.json()
+
+
+def api_simulate(round_id, seed_index, vx, vy, vw=15, vh=15):
+    for attempt in range(5):
+        resp = session.post(f"{BASE}/astar-island/simulate", json={
+            "round_id": round_id, "seed_index": seed_index,
+            "viewport_x": vx, "viewport_y": vy,
+            "viewport_w": vw, "viewport_h": vh,
+        })
+        if resp.status_code == 429:
+            time.sleep(2 ** attempt)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    resp.raise_for_status()
+
+
+def api_submit(round_id, seed_index, prediction):
+    save_dir = os.path.join("data", "runs", round_id)
+    os.makedirs(save_dir, exist_ok=True)
+    np.save(os.path.join(save_dir, f"seed_{seed_index}.npy"), prediction)
+
+    for attempt in range(5):
+        resp = session.post(f"{BASE}/astar-island/submit", json={
+            "round_id": round_id, "seed_index": seed_index,
+            "prediction": prediction.tolist(),
+        })
+        if resp.status_code == 429:
+            time.sleep(2 ** attempt)
+            continue
+        resp.raise_for_status()
+        return resp.json()
+    resp.raise_for_status()
+
+
+# ── V2 feature extraction ───────────────────────────────────────────────────
+
+def compute_settlement_distance(grid):
+    dist = np.full((H, W), 99, dtype=np.int32)
+    queue = deque()
+    for y in range(H):
+        for x in range(W):
+            if grid[y][x] in (SETTLEMENT, PORT):
+                dist[y, x] = 0
+                queue.append((x, y))
+    while queue:
+        x, y = queue.popleft()
+        for nx, ny in _neighbors(x, y):
+            if dist[ny, nx] > dist[y, x] + 1:
+                dist[ny, nx] = dist[y, x] + 1
+                queue.append((nx, ny))
+    return dist
+
+
+def compute_settlement_clusters(grid):
+    cluster_size = np.zeros((H, W), dtype=np.int32)
+    visited = np.zeros((H, W), dtype=bool)
+    for y in range(H):
+        for x in range(W):
+            if grid[y][x] not in (SETTLEMENT, PORT) or visited[y, x]:
+                continue
+            cluster = []
+            queue = deque([(x, y)])
+            visited[y, x] = True
+            while queue:
+                cx, cy = queue.popleft()
+                cluster.append((cx, cy))
+                for nx, ny in _neighbors(cx, cy):
+                    if not visited[ny, nx] and grid[ny][nx] in (SETTLEMENT, PORT):
+                        visited[ny, nx] = True
+                        queue.append((nx, ny))
+            for cx, cy in cluster:
+                cluster_size[cy, cx] = len(cluster)
+    return cluster_size
+
+
+def extract_features_v2(x, y, grid, dist_map, cluster_map):
+    terrain = grid[y][x]
+    adj_s = adj_f = adj_ocean = adj_plains = 0
+    for nx, ny in _neighbors(x, y):
+        c = grid[ny][nx]
+        if c in (SETTLEMENT, PORT):
+            adj_s += 1
+        elif c == FOREST:
+            adj_f += 1
+        elif c == OCEAN:
+            adj_ocean += 1
+        elif c in (PLAINS, EMPTY):
+            adj_plains += 1
+    coastal = 1 if adj_ocean > 0 else 0
+    adj_s_bin = min(adj_s, 3)
+    adj_f_bin = min(adj_f, 4)
+    dist_bin = min(int(dist_map[y, x]), 5)
+    cluster = cluster_map[y, x]
+    cluster_bin = 0 if cluster == 0 else (1 if cluster <= 2 else (2 if cluster <= 5 else 3))
+    adj_plains_bin = min(adj_plains, 3)
+    return (terrain, adj_s_bin, adj_f_bin, coastal, dist_bin, cluster_bin, adj_plains_bin)
+
+
+def cell_context_markov(grid, x, y):
+    terrain = grid[y][x]
+    if terrain in (OCEAN, MOUNTAIN):
+        return None
+    n_s = n_f = n_ocean = 0
+    for nx, ny in _neighbors(x, y):
+        nb = grid[ny][nx]
+        if nb in (SETTLEMENT, PORT):
+            n_s += 1
+        elif nb == FOREST:
+            n_f += 1
+        elif nb == OCEAN:
+            n_ocean += 1
+    return (TERRAIN_TO_CLASS.get(terrain, 0), min(n_s, 3), min(n_f, 3), int(n_ocean > 0))
+
+
+# ── Context groups for per-context rescaling ─────────────────────────────────
+
+def get_context_group(terrain, cluster_bin, coastal):
+    """Classify a cell into a rescaling context group."""
+    if terrain in (SETTLEMENT, PORT):
+        if cluster_bin >= 2:
+            return "settl_clustered"
+        elif coastal:
+            return "settl_coastal"
+        else:
+            return "settl_isolated"
+    elif terrain in (PLAINS, EMPTY):
+        if coastal:
+            return "plains_coastal"
+        else:
+            return "plains_inland"
+    elif terrain == FOREST:
+        return "forest"
+    return "other"
+
+
+# ── Model loading and prediction ─────────────────────────────────────────────
+
+def load_v6_model(path="data/replay_model_v2.json"):
+    """Load pre-built v2 model with replay data + Markov transitions."""
+    from build_replay_model_v2 import load_model
+    return load_model(path)
+
+
+def predict_v2_features(grid, lookup, baseline, regime_lookup=None, regime_baseline=None):
+    """Predict using v2 feature lookup with hierarchical fallback."""
+    dist_map = compute_settlement_distance(grid)
+    cluster_map = compute_settlement_clusters(grid)
+    pred = np.zeros((H, W, NUM_CLASSES))
+
+    primary = regime_lookup if regime_lookup else lookup
+    primary_base = regime_baseline if regime_baseline else baseline
+
+    for y in range(H):
+        for x in range(W):
+            key = extract_features_v2(x, y, grid, dist_map, cluster_map)
+
+            # Try primary lookup first (regime-specific or combined)
+            if key in primary:
+                pred[y, x] = primary[key]
+            elif key in lookup:
+                pred[y, x] = lookup[key]
+            else:
+                # Fallback 1: drop adj_plains_bin
+                fb1 = key[:6] + (0,)
+                if fb1 in primary:
+                    pred[y, x] = primary[fb1]
+                elif fb1 in lookup:
+                    pred[y, x] = lookup[fb1]
+                else:
+                    # Fallback 2: drop cluster_bin
+                    fb2 = key[:5] + (0, 0)
+                    if fb2 in primary:
+                        pred[y, x] = primary[fb2]
+                    elif fb2 in lookup:
+                        pred[y, x] = lookup[fb2]
+                    else:
+                        # Fallback 3: terrain baseline
+                        t = grid[y][x]
+                        if t in primary_base:
+                            pred[y, x] = primary_base[t]
+                        elif t in baseline:
+                            pred[y, x] = baseline[t]
+                        else:
+                            pred[y, x] = 1.0 / NUM_CLASSES
+
+    return normalize_pred(pred)
+
+
+def predict_markov(grid, markov_matrices, markov_direct, n_steps=50,
+                   blend_direct=0.3):
+    """Predict using Markov transition matrices."""
+    pred = np.zeros((H, W, NUM_CLASSES))
+    power_cache = {}
+
+    for y in range(H):
+        for x in range(W):
+            terrain = grid[y][x]
+            if terrain == OCEAN:
+                pred[y, x, 0] = 1.0
+                continue
+            if terrain == MOUNTAIN:
+                pred[y, x, 5] = 1.0
+                continue
+
+            ctx = cell_context_markov(grid, x, y)
+            if ctx is None:
+                pred[y, x, 0] = 1.0
+                continue
+
+            if ctx not in power_cache:
+                T = markov_matrices.get(ctx)
+                if T is not None:
+                    power_cache[ctx] = np.linalg.matrix_power(T, n_steps)
+                else:
+                    power_cache[ctx] = None
+
+            T_n = power_cache[ctx]
+            if T_n is None:
+                pred[y, x] = 1.0 / NUM_CLASSES
+                continue
+
+            initial_cls = TERRAIN_TO_CLASS.get(int(terrain), 0)
+            one_hot = np.zeros(NUM_CLASSES)
+            one_hot[initial_cls] = 1.0
+            markov_pred = one_hot @ T_n
+
+            if blend_direct > 0 and ctx in markov_direct:
+                markov_pred = ((1 - blend_direct) * markov_pred +
+                               blend_direct * markov_direct[ctx])
+
+            pred[y, x] = markov_pred
+
+    return normalize_pred(pred)
+
+
+def ensemble_predict(grid, model, regime="survival", ensemble_alpha=0.7):
+    """Combine feature lookup + Markov predictions.
+
+    Args:
+        grid: initial terrain grid
+        model: loaded v6 model dict
+        regime: detected regime ("survival" or "collapse")
+        ensemble_alpha: weight for feature model (1-alpha for Markov)
+    """
+    # Feature lookup prediction
+    regime_lookup = model["regime_lookups"].get(regime)
+    regime_baseline = model["regime_baselines"].get(regime)
+    feature_pred = predict_v2_features(
+        grid, model["lookup"], model["baseline"],
+        regime_lookup, regime_baseline,
+    )
+
+    # Markov prediction
+    if model.get("markov_matrices"):
+        markov_pred = predict_markov(
+            grid, model["markov_matrices"], model["markov_direct"],
+        )
+        # Blend: higher alpha = more feature model
+        pred = ensemble_alpha * feature_pred + (1 - ensemble_alpha) * markov_pred
+    else:
+        pred = feature_pred
+
+    return normalize_pred(pred)
+
+
+# ── Viewport planning (entropy-targeted) ─────────────────────────────────────
+
+def plan_viewports(initial_grid, n_viewports, model_pred=None):
+    """Plan viewports prioritizing dynamic, high-entropy cells."""
+    grid = np.array(initial_grid)
+
+    # Compute importance score per cell
+    importance = np.zeros((H, W))
+    for y in range(H):
+        for x in range(W):
+            t = grid[y, x]
+            if t in (OCEAN, MOUNTAIN):
+                continue
+            if t in (SETTLEMENT, PORT):
+                importance[y, x] = 20  # settlements are highest priority
+            elif t in (PLAINS, EMPTY):
+                # Check if near settlements
+                for nx, ny in _neighbors(x, y):
+                    if grid[ny, nx] in (SETTLEMENT, PORT):
+                        importance[y, x] = max(importance[y, x], 5)
+                        break
+                if importance[y, x] == 0:
+                    importance[y, x] = 1
+            elif t == FOREST:
+                importance[y, x] = 2
+
+    # Add model entropy if available
+    if model_pred is not None:
+        p_safe = np.maximum(model_pred, 1e-10)
+        ent = -np.sum(p_safe * np.log(p_safe), axis=-1)
+        importance += ent * 10  # entropy weighting
+
+    candidates = []
+    for vy in range(0, H, 3):
+        for vx in range(0, W, 3):
+            vw = min(15, W - vx)
+            vh = min(15, H - vy)
+            if vw < 5 or vh < 5:
+                continue
+            score = importance[vy:vy + vh, vx:vx + vw].sum()
+            candidates.append((score, vx, vy, vw, vh))
+
+    candidates.sort(reverse=True)
+    selected = []
+    covered = set()
+    for score, vx, vy, vw, vh in candidates:
+        if len(selected) >= n_viewports:
+            break
+        new_cells = sum(1 for dy in range(vh) for dx in range(vw)
+                        if (vx + dx, vy + dy) not in covered)
+        if new_cells < vw * vh * 0.25:
+            continue
+        for dy in range(vh):
+            for dx in range(vw):
+                covered.add((vx + dx, vy + dy))
+        selected.append((vx, vy, vw, vh))
+    return selected
+
+
+# ── Per-context rate estimation ──────────────────────────────────────────────
+
+def estimate_context_rates(observations, initial_grid):
+    """Estimate survival/expansion rates per context group.
+
+    Returns dict with group rates and group_n counts for confidence weighting.
+    """
+    grid = np.array(initial_grid)
+    dist_map = compute_settlement_distance(grid)
+    cluster_map = compute_settlement_clusters(grid)
+
+    group_survived = defaultdict(int)
+    group_total = defaultdict(int)
+
+    for obs in observations:
+        vx, vy = obs["vx"], obs["vy"]
+        for dy, row in enumerate(obs["grid"]):
+            for dx, cell in enumerate(row):
+                y, x = vy + dy, vx + dx
+                if y >= H or x >= W:
+                    continue
+                terrain = grid[y, x]
+                cls = map_to_class(cell)
+
+                cluster_bin = cluster_map[y, x]
+                cluster_bin = 0 if cluster_bin == 0 else (1 if cluster_bin <= 2 else (2 if cluster_bin <= 5 else 3))
+                coastal = 1 if any(grid[ny, nx] == OCEAN for nx, ny in _neighbors(x, y)) else 0
+
+                group = get_context_group(terrain, cluster_bin, coastal)
+                group_total[group] += 1
+                if cls in (1, 2):  # survived as settlement/port
+                    group_survived[group] += 1
+
+    rates = {}
+    for group in group_total:
+        rates[group] = group_survived[group] / max(group_total[group], 1)
+        rates[f"{group}_n"] = group_total[group]
+
+    return rates
+
+
+def estimate_global_rates(observations, initial_grid):
+    """Estimate global survival/expansion rates (fallback)."""
+    grid = np.array(initial_grid)
+    n_settl = n_surv = n_plains = n_exp = 0
+
+    for obs in observations:
+        vx, vy = obs["vx"], obs["vy"]
+        for dy, row in enumerate(obs["grid"]):
+            for dx, cell in enumerate(row):
+                y, x = vy + dy, vx + dx
+                if y >= H or x >= W:
+                    continue
+                init = grid[y, x]
+                cls = map_to_class(cell)
+                if init in (SETTLEMENT, PORT):
+                    n_settl += 1
+                    if cls in (1, 2):
+                        n_surv += 1
+                if init in (PLAINS, EMPTY):
+                    n_plains += 1
+                    if cls in (1, 2):
+                        n_exp += 1
+
+    return {
+        "survival_rate": n_surv / max(n_settl, 1),
+        "expansion_rate": n_exp / max(n_plains, 1),
+        "n_settlements": n_settl,
+        "n_plains": n_plains,
+    }
+
+
+# ── Per-context rescaling ───────────────────────────────────────────────────
+
+def rescale_prediction_v6(model_pred, initial_grid, context_rates, global_rates,
+                          min_samples_per_group=10):
+    """Rescale predictions per context group to match observed rates.
+
+    Falls back to global rates when a context group has too few observed samples.
+    """
+    grid = np.array(initial_grid)
+    pred = model_pred.copy()
+    dist_map = compute_settlement_distance(grid)
+    cluster_map = compute_settlement_clusters(grid)
+
+    # Compute model average rates per context group
+    model_group_sum = defaultdict(float)
+    model_group_n = defaultdict(int)
+
+    for y in range(H):
+        for x in range(W):
+            terrain = grid[y, x]
+            if terrain in (OCEAN, MOUNTAIN):
+                continue
+            cluster_bin = cluster_map[y, x]
+            cluster_bin = 0 if cluster_bin == 0 else (1 if cluster_bin <= 2 else (2 if cluster_bin <= 5 else 3))
+            coastal = 1 if any(grid[ny, nx] == OCEAN for nx, ny in _neighbors(x, y)) else 0
+            group = get_context_group(terrain, cluster_bin, coastal)
+            p_settl = pred[y, x, 1] + pred[y, x, 2]
+            model_group_sum[group] += p_settl
+            model_group_n[group] += 1
+
+    model_group_avg = {}
+    for g in model_group_sum:
+        model_group_avg[g] = model_group_sum[g] / max(model_group_n[g], 1)
+
+    # Get the global scale factors as fallback
+    global_surv_scale = 1.0
+    global_exp_scale = 1.0
+    all_settl_groups = [g for g in model_group_avg if "settl" in g]
+    all_other_groups = [g for g in model_group_avg if "settl" not in g]
+    if all_settl_groups:
+        avg_settl = np.mean([model_group_avg[g] for g in all_settl_groups])
+        if avg_settl > MIN_PROB:
+            global_surv_scale = np.clip(global_rates["survival_rate"] / avg_settl, 0.05, 5.0)
+    if all_other_groups:
+        avg_other = np.mean([model_group_avg[g] for g in all_other_groups])
+        if avg_other > MIN_PROB:
+            global_exp_scale = np.clip(global_rates["expansion_rate"] / avg_other, 0.05, 5.0)
+
+    # Compute scale factors per group, with fallback
+    group_scales = {}
+    for group in model_group_avg:
+        obs_n = context_rates.get(f"{group}_n", 0)
+        obs_rate = context_rates.get(group)
+
+        if obs_rate is not None and obs_n >= min_samples_per_group and model_group_avg[group] > MIN_PROB:
+            # Enough samples: use per-context rate, but blend with global
+            ctx_scale = obs_rate / model_group_avg[group]
+            global_scale = global_surv_scale if "settl" in group else global_exp_scale
+            # Blend: more samples → trust context more
+            blend = min(1.0, obs_n / 30.0)
+            group_scales[group] = np.clip(
+                blend * ctx_scale + (1 - blend) * global_scale, 0.05, 5.0)
+        else:
+            # Not enough samples: use global rate
+            group_scales[group] = global_surv_scale if "settl" in group else global_exp_scale
+
+    # Apply rescaling
+    for y in range(H):
+        for x in range(W):
+            terrain = grid[y, x]
+            if terrain in (OCEAN, MOUNTAIN):
+                continue
+
+            cluster_bin = cluster_map[y, x]
+            cluster_bin = 0 if cluster_bin == 0 else (1 if cluster_bin <= 2 else (2 if cluster_bin <= 5 else 3))
+            coastal = 1 if any(grid[ny, nx] == OCEAN for nx, ny in _neighbors(x, y)) else 0
+            group = get_context_group(terrain, cluster_bin, coastal)
+            scale = group_scales.get(group, 1.0)
+
+            p = pred[y, x].copy()
+            p_settl = p[1] + p[2]
+            new_settl = np.clip(p_settl * scale, MIN_PROB, 1 - 4 * MIN_PROB)
+
+            if p_settl > MIN_PROB:
+                port_frac = p[2] / p_settl
+            else:
+                port_frac = 0.5 if terrain == PORT else 0.0
+
+            p[1] = new_settl * (1 - port_frac)
+            p[2] = new_settl * port_frac
+
+            remaining = 1 - new_settl
+            if terrain in (SETTLEMENT, PORT):
+                death = np.array([p[0], p[3], p[4]])
+                death_sum = death.sum()
+                if death_sum > MIN_PROB:
+                    p[0], p[3], p[4] = death / death_sum * remaining
+                else:
+                    p[0] = remaining * 0.60
+                    p[3] = remaining * 0.05
+                    p[4] = remaining * 0.35
+                p[5] = 0
+            else:
+                other = np.array([p[0], p[3], p[4], p[5]])
+                other_sum = other.sum()
+                if other_sum > MIN_PROB:
+                    p[0], p[3], p[4], p[5] = other / other_sum * remaining
+
+            pred[y, x] = p
+
+    return normalize_pred(pred)
+
+
+# ── Settlement data integration ──────────────────────────────────────────────
+
+def integrate_settlement_data(pred, observations, initial_grid):
+    """Use settlement stats (pop/food/defense) to update predictions.
+
+    High-resource settlements are very likely alive → boost settlement prob.
+    Dead/missing settlements → boost ruin/forest/empty probs.
+    """
+    grid = np.array(initial_grid)
+    result = pred.copy()
+
+    for obs in observations:
+        settlements = obs.get("settlements", [])
+        if not settlements:
+            continue
+
+        vx, vy = obs["vx"], obs["vy"]
+
+        for s in settlements:
+            sx, sy = s.get("x"), s.get("y")
+            if sx is None or sy is None:
+                continue
+            if sy >= H or sx >= W:
+                continue
+
+            alive = s.get("alive", True)
+            pop = s.get("population", 0.5)
+            food = s.get("food", 0.3)
+            defense = s.get("defense", 0.3)
+
+            if alive:
+                # Confidence in survival based on resources
+                resource_score = 0.3 * pop + 0.4 * food + 0.3 * defense
+                confidence = np.clip(0.3 + 0.5 * resource_score, 0.3, 0.8)
+
+                # Boost settlement/port probability
+                has_port = s.get("has_port", False)
+                if has_port:
+                    settl_dist = np.array([0, 0, 1, 0, 0, 0], dtype=np.float64)
+                else:
+                    settl_dist = np.array([0, 1, 0, 0, 0, 0], dtype=np.float64)
+                settl_dist = np.maximum(settl_dist, MIN_PROB)
+                settl_dist /= settl_dist.sum()
+
+                result[sy, sx] = (1 - confidence) * result[sy, sx] + confidence * settl_dist
+
+                # Propagate to neighbors: higher survival → more likely expansion
+                for nx, ny in _neighbors(sx, sy):
+                    if grid[ny][nx] in (PLAINS, EMPTY, FOREST):
+                        boost = 0.05 * resource_score
+                        result[ny, nx, 1] += boost
+                        result[ny, nx, 2] += boost * 0.1
+            else:
+                # Dead settlement → boost death outcomes
+                death_dist = np.array([0.55, 0, 0, 0.10, 0.35, 0], dtype=np.float64)
+                death_dist = np.maximum(death_dist, MIN_PROB)
+                death_dist /= death_dist.sum()
+                confidence = 0.6
+                result[sy, sx] = (1 - confidence) * result[sy, sx] + confidence * death_dist
+
+    return normalize_pred(result)
+
+
+# ── Bayesian observation blending ────────────────────────────────────────────
+
+def bayesian_blend_observations(pred, observations, initial_grid,
+                                 prior_strength=5.0):
+    """Bayesian blending using Dirichlet-Categorical conjugate update.
+
+    Model prediction = Dirichlet prior (scaled by prior_strength).
+    Each observation = one categorical sample.
+    Posterior = updated Dirichlet.
+
+    prior_strength controls how much we trust the model vs observations.
+    Higher = trust model more. A single observation carries weight 1.
+    With ~10 observations per cell, prior_strength=5 means model is ~1/3 weight.
+    """
+    grid = np.array(initial_grid)
+    obs_counts = np.zeros((H, W, NUM_CLASSES), dtype=np.float64)
+    n_obs = np.zeros((H, W), dtype=np.float64)
+
+    for obs in observations:
+        vx, vy = obs["vx"], obs["vy"]
+        for dy, row in enumerate(obs["grid"]):
+            for dx, cell in enumerate(row):
+                y, x = vy + dy, vx + dx
+                if y >= H or x >= W:
+                    continue
+                obs_counts[y, x, map_to_class(cell)] += 1
+                n_obs[y, x] += 1
+
+    result = pred.copy()
+    for y in range(H):
+        for x in range(W):
+            if n_obs[y, x] == 0:
+                continue
+            terrain = grid[y, x]
+            if terrain in (OCEAN, MOUNTAIN):
+                continue
+
+            # Dirichlet prior from model prediction
+            alpha_prior = pred[y, x] * prior_strength
+            alpha_prior = np.maximum(alpha_prior, MIN_PROB * prior_strength)
+
+            # Posterior = prior + observed counts
+            alpha_post = alpha_prior + obs_counts[y, x]
+
+            # Posterior mean
+            result[y, x] = alpha_post / alpha_post.sum()
+
+    return normalize_pred(result)
+
+
+# ── Regime detection from observations ───────────────────────────────────────
+
+def detect_regime(observations, initial_grid):
+    """Detect regime from observation data."""
+    grid = np.array(initial_grid)
+    n_settl = n_surv = 0
+
+    for obs in observations:
+        vx, vy = obs["vx"], obs["vy"]
+        for dy, row in enumerate(obs["grid"]):
+            for dx, cell in enumerate(row):
+                y, x = vy + dy, vx + dx
+                if y >= H or x >= W:
+                    continue
+                if grid[y, x] in (SETTLEMENT, PORT):
+                    n_settl += 1
+                    if map_to_class(cell) in (1, 2):
+                        n_surv += 1
+
+    if n_settl < 3:
+        return "survival", 0.5  # not enough data
+    rate = n_surv / n_settl
+    if rate < 0.10:
+        return "collapse", min(1.0, n_settl / 10)
+    elif rate > 0.20:
+        return "survival", min(1.0, n_settl / 10)
+    else:
+        return "uncertain", min(1.0, n_settl / 10)
+
+
+# ── Main solver ─────────────────────────────────────────────────────────────
+
+def solve():
+    print("=" * 60)
+    print("ASTAR ISLAND SOLVER v6")
+    print("  replay ensemble + local rescaling + settlement data")
+    print("=" * 60)
+
+    # Get round info
+    print("\n[0] Fetching active round...")
+    round_info = get_active_round()
+    round_id = round_info["id"]
+    detail = get_round_detail(round_id)
+    initial_states = detail["initial_states"]
+    budget = get_budget()
+    total_budget = budget["queries_max"] - budget["queries_used"]
+    n_seeds = len(initial_states)
+    print(f"    Round: {round_id}")
+    print(f"    Seeds: {n_seeds}, Budget: {total_budget} queries")
+
+    # Load model
+    print("\n[1] Loading v6 model...")
+    model_path = "data/replay_model_v2.json"
+    if os.path.exists(model_path):
+        model = load_v6_model(model_path)
+        has_markov = bool(model.get("markov_matrices"))
+        print(f"    Loaded: {model['stats']['n_feature_keys']} feature keys, "
+              f"{model['stats'].get('n_markov_contexts', 0)} Markov contexts")
+    else:
+        # Fallback to GT-only model
+        print("    WARNING: No replay model found, falling back to GT-only")
+        from feature_predictor import load_cache, extract_seeds, build_terrain_baseline
+        from feature_predictor_v2 import build_feature_lookup_v2
+        cache = load_cache()
+        seeds = extract_seeds(cache)
+        lookup = build_feature_lookup_v2(seeds)
+        baseline = build_terrain_baseline(seeds)
+        model = {
+            "lookup": lookup,
+            "baseline": baseline,
+            "regime_lookups": {},
+            "regime_baselines": {},
+            "markov_matrices": {},
+            "markov_direct": {},
+            "stats": {"n_feature_keys": len(lookup), "n_markov_contexts": 0},
+        }
+        has_markov = False
+        print(f"    GT model: {len(seeds)} seeds, {len(lookup)} feature keys")
+
+    # ── Phase 1: Build base predictions for viewport planning ────────
+    print("\n[2] Computing base predictions for viewport planning...")
+    base_preds = {}
+    for seed_idx in range(n_seeds):
+        grid = initial_states[seed_idx]["grid"]
+        base_preds[seed_idx] = ensemble_predict(grid, model, regime="survival",
+                                                 ensemble_alpha=0.7 if has_markov else 1.0)
+
+    # ── Phase 2: OBSERVE with targeted viewports ─────────────────────
+    print(f"\n[3] Observing end states ({total_budget} queries)...")
+
+    queries_per_seed = total_budget // n_seeds
+    queries_used = 0
+    all_observations = {i: [] for i in range(n_seeds)}
+
+    for seed_idx in range(n_seeds):
+        grid = initial_states[seed_idx]["grid"]
+        n_queries = queries_per_seed
+        if seed_idx == n_seeds - 1:
+            n_queries = total_budget - queries_used
+
+        viewports = plan_viewports(grid, n_queries, model_pred=base_preds[seed_idx])
+        print(f"\n  [Seed {seed_idx}] {len(viewports)} viewports")
+
+        for vx, vy, vw, vh in viewports:
+            result = api_simulate(round_id, seed_idx, vx, vy, vw, vh)
+            queries_used += 1
+
+            all_observations[seed_idx].append({
+                "vx": vx, "vy": vy, "vw": vw, "vh": vh,
+                "grid": result["grid"],
+                "settlements": result.get("settlements", []),
+            })
+
+            alive = sum(1 for s in result.get("settlements", []) if s.get("alive"))
+            total_s = len(result.get("settlements", []))
+            print(f"    ({vx},{vy}) {vw}x{vh}: {alive}/{total_s} alive", flush=True)
+            time.sleep(0.25)
+
+    # ── Phase 3: Detect regime + estimate rates ──────────────────────
+    print(f"\n[4] Detecting regime and estimating rates...")
+
+    # Pool observations for regime detection
+    all_obs_flat = []
+    for seed_idx in range(n_seeds):
+        all_obs_flat.extend(all_observations[seed_idx])
+
+    # Use first seed's grid for regime detection (all seeds share same initial layout)
+    regime, confidence = detect_regime(all_obs_flat, initial_states[0]["grid"])
+    print(f"    Regime: {regime} (confidence={confidence:.2f})")
+
+    # Estimate per-context rates (pooled across seeds)
+    pooled_context_rates = defaultdict(lambda: {"survived": 0, "total": 0})
+    pooled_global = {"n_surv": 0, "n_settl": 0, "n_exp": 0, "n_plains": 0}
+
+    for seed_idx in range(n_seeds):
+        grid = initial_states[seed_idx]["grid"]
+        ctx_rates = estimate_context_rates(all_observations[seed_idx], grid)
+        glob_rates = estimate_global_rates(all_observations[seed_idx], grid)
+
+        for group, rate in ctx_rates.items():
+            # We need raw counts, not rates — recompute
+            pass
+
+        pooled_global["n_surv"] += glob_rates["survival_rate"] * glob_rates["n_settlements"]
+        pooled_global["n_settl"] += glob_rates["n_settlements"]
+        pooled_global["n_exp"] += glob_rates["expansion_rate"] * glob_rates["n_plains"]
+        pooled_global["n_plains"] += glob_rates["n_plains"]
+
+    global_rates = {
+        "survival_rate": pooled_global["n_surv"] / max(pooled_global["n_settl"], 1),
+        "expansion_rate": pooled_global["n_exp"] / max(pooled_global["n_plains"], 1),
+    }
+    print(f"    Global survival: {global_rates['survival_rate']:.3f}")
+    print(f"    Global expansion: {global_rates['expansion_rate']:.3f}")
+
+    # ── Phase 4: PREDICT + SUBMIT ────────────────────────────────────
+    print(f"\n[5] Building predictions and submitting...")
+
+    ensemble_alpha = 0.7 if has_markov else 1.0
+
+    for seed_idx in range(n_seeds):
+        grid = initial_states[seed_idx]["grid"]
+
+        # Step 1: Ensemble prediction (feature + Markov)
+        pred = ensemble_predict(grid, model, regime=regime,
+                                ensemble_alpha=ensemble_alpha)
+
+        # Step 2: Per-context rescaling
+        ctx_rates = estimate_context_rates(all_observations[seed_idx], grid)
+        pred = rescale_prediction_v6(pred, grid, ctx_rates, global_rates)
+
+        # Step 3: Settlement data integration
+        pred = integrate_settlement_data(pred, all_observations[seed_idx], grid)
+
+        # Step 4: Very light Bayesian observation blending (ps=30 optimal)
+        pred = bayesian_blend_observations(pred, all_observations[seed_idx], grid,
+                                            prior_strength=30.0)
+
+        # Submit
+        result = api_submit(round_id, seed_idx, pred)
+        print(f"  Seed {seed_idx}: submitted → {result['status']}")
+
+    print(f"\n{'=' * 60}")
+    print(f"All {n_seeds} seeds submitted!")
+    print(f"Queries used: {queries_used}/{total_budget}")
+    print(f"Regime: {regime}, Survival: {global_rates['survival_rate']:.3f}")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    import sys
+    if "--backtest" in sys.argv:
+        print("Backtest mode — use backtest_v6.py instead")
+    else:
+        solve()
