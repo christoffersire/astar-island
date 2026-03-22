@@ -138,6 +138,47 @@ class ParameterExtractor:
             if wealth is None:
                 self.round_params[rid] = (surv, self._default_wealth)
 
+    def fit_from_preprocessed(self, preprocessed_dir: str = "data/preprocessed",
+                              exclude_rounds: list[str] | None = None) -> bool:
+        """Fit from preprocessed parameters.json files (~instant vs minutes).
+
+        Returns True if successful, False if no preprocessed data found.
+        """
+        exclude = set(exclude_rounds or [])
+
+        if not os.path.isdir(preprocessed_dir):
+            return False
+
+        found = False
+        for round_id in sorted(os.listdir(preprocessed_dir)):
+            if round_id in exclude:
+                continue
+            params_path = os.path.join(preprocessed_dir, round_id, "parameters.json")
+            if not os.path.isfile(params_path):
+                continue
+
+            try:
+                with open(params_path) as f:
+                    data = json.load(f)
+                summary = data.get("summary", {})
+                surv = summary.get("mean_survival_rate")
+                wealth = summary.get("mean_wealth_port")
+                if surv is not None:
+                    self.round_params[round_id] = (float(surv), float(wealth) if wealth is not None else None)
+                    found = True
+            except (json.JSONDecodeError, OSError):
+                continue
+
+        if found:
+            # Compute default wealth_port
+            wealth_values = [w for _, w in self.round_params.values() if w is not None]
+            self._default_wealth = float(np.mean(wealth_values)) if wealth_values else -0.27
+            for rid, (surv, wealth) in list(self.round_params.items()):
+                if wealth is None:
+                    self.round_params[rid] = (surv, self._default_wealth)
+
+        return found
+
     @classmethod
     def from_json(cls, path: str = "data/regime_parameters.json") -> "ParameterExtractor":
         """Load pre-computed parameters from JSON (avoids re-reading all replays)."""

@@ -190,6 +190,89 @@ class MarkovPredictor:
         for regime, matrices in self.regime_transitions.items():
             print(f"  {regime}: {len(matrices)} context keys")
 
+    def fit_from_preprocessed(self, preprocessed_dir="data/preprocessed",
+                              include_rounds: list[str] | None = None):
+        """Fit from preprocessed .npz files instead of raw JSON replays.
+
+        ~100x faster than fit() since it loads compact numpy arrays
+        instead of parsing thousands of JSON files.
+        """
+        from gcp.preprocess_replays import load_transitions
+
+        if not os.path.exists(preprocessed_dir):
+            print(f"[markov] No preprocessed dir at {preprocessed_dir}, falling back to raw")
+            return False
+
+        round_dirs = [d for d in os.listdir(preprocessed_dir)
+                      if os.path.isdir(os.path.join(preprocessed_dir, d))]
+        if include_rounds is not None:
+            round_dirs = [d for d in round_dirs if d in include_rounds]
+
+        if not round_dirs:
+            return False
+
+        for round_id in sorted(round_dirs):
+            try:
+                transitions, direct_counts = load_transitions(round_id, preprocessed_dir)
+            except (FileNotFoundError, Exception):
+                continue
+
+            for ctx, counts in transitions.items():
+                self.transition_counts[ctx] += counts
+            for ctx, counts in direct_counts.items():
+                self.direct_counts[ctx] += counts
+                self.direct_totals[ctx] += int(counts.sum())
+
+        self.fitted = True
+        n_contexts = len(self.transition_counts)
+        total = sum(int(c.sum()) for c in self.transition_counts.values())
+        print(f"[markov] Fitted from preprocessed: {len(round_dirs)} rounds, "
+              f"{total:,} transitions across {n_contexts} contexts")
+        return True
+
+    def fit_per_round_from_preprocessed(self, preprocessed_dir="data/preprocessed",
+                                         include_rounds: list[str] | None = None):
+        """Fit per-round transition matrices from preprocessed data.
+
+        Stores self.round_transitions[round_id][ctx] = (6,6) normalized matrix.
+        Used by predict_weighted() for regime-weighted Markov prediction.
+        """
+        from gcp.preprocess_replays import load_transitions
+
+        if not os.path.exists(preprocessed_dir):
+            return False
+
+        round_dirs = [d for d in os.listdir(preprocessed_dir)
+                      if os.path.isdir(os.path.join(preprocessed_dir, d))]
+        if include_rounds is not None:
+            round_dirs = [d for d in round_dirs if d in include_rounds]
+
+        if not round_dirs:
+            return False
+
+        for round_id in sorted(round_dirs):
+            try:
+                transitions, _ = load_transitions(round_id, preprocessed_dir)
+            except (FileNotFoundError, Exception):
+                continue
+
+            # Normalize counts to transition probabilities
+            matrices = {}
+            for ctx, counts in transitions.items():
+                row_sums = counts.sum(axis=1, keepdims=True)
+                row_sums = np.maximum(row_sums, 1)
+                matrices[ctx] = counts / row_sums
+
+            self.round_transitions[round_id] = matrices
+
+            # Also accumulate into global counts
+            for ctx, counts in transitions.items():
+                self.transition_counts[ctx] += counts
+
+        self.fitted = True
+        print(f"[markov] Per-round fit from preprocessed: {len(self.round_transitions)} rounds")
+        return True
+
     def _extract_transitions(self, replay):
         """Extract transitions from one replay. Returns count of transitions."""
         frames = replay["frames"]

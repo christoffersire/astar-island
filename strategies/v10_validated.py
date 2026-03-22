@@ -108,13 +108,18 @@ class V10Strategy(Strategy):
         )
         map_estimate = estimator.estimate_from_map(seed0_grid)
 
-        # Extract wealth_port via ParameterExtractor
+        # Extract wealth_port via ParameterExtractor (prefer preprocessed)
         wealth_port = -0.27  # default
         param_extractor = None
         try:
             if ParameterExtractor is not None:
                 param_extractor = ParameterExtractor(replay_dir=self.replay_dir)
-                param_extractor.fit(exclude_rounds=exclude)
+                preprocessed_dir = os.path.join(os.path.dirname(self.replay_dir), "preprocessed")
+                fitted = param_extractor.fit_from_preprocessed(
+                    preprocessed_dir=preprocessed_dir, exclude_rounds=exclude
+                )
+                if not fitted:
+                    param_extractor.fit(exclude_rounds=exclude)
                 wealth_port = param_extractor.default_wealth_port()
         except Exception:
             pass  # Fall back to default if no replay data
@@ -229,16 +234,28 @@ class V10Strategy(Strategy):
         markov_weight = self._compute_markov_weight(confidence)
         actual_markov_weight = 0.0
         try:
-            if MarkovPredictor is not None and os.path.exists(self.replay_dir) and markov_weight > 0:
+            preprocessed_dir = os.path.join(os.path.dirname(self.replay_dir), "preprocessed")
+            has_preprocessed = os.path.isdir(preprocessed_dir)
+            has_replays = os.path.exists(self.replay_dir)
+
+            if MarkovPredictor is not None and (has_preprocessed or has_replays) and markov_weight > 0:
                 predictor = MarkovPredictor()
                 include = self.train_round_ids
                 if include is None:
                     include = list(round_survivals.keys()) if round_survivals else None
 
-                predictor.fit_per_round(
-                    replay_dir=self.replay_dir,
-                    include_rounds=include,
-                )
+                # Prefer preprocessed data (~100x faster)
+                fitted = False
+                if has_preprocessed:
+                    fitted = predictor.fit_per_round_from_preprocessed(
+                        preprocessed_dir=preprocessed_dir,
+                        include_rounds=include,
+                    )
+                if not fitted and has_replays:
+                    predictor.fit_per_round(
+                        replay_dir=self.replay_dir,
+                        include_rounds=include,
+                    )
 
                 for seed_idx in range(n_seeds):
                     grid = initial_states[seed_idx]["grid"]
