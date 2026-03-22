@@ -1,6 +1,21 @@
 __pycache__/
 *.pyc
 .env
-analysis_*.json
+
+# Large data files (stored in GCS: gs://astar-island-data/)
+data/replays/
+data/cnn_model.pt
+data/cnn_training_data.npz
+data/nn_sim_models/
+data/replay_db.json
+
+# Old model artifacts
 model.json*
 model.pkl*
+analysis_*.json
+
+# IDE
+.idea/
+.vscode/
+.worktrees/
+data/runs/
