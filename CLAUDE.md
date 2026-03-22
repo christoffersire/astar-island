@@ -2,10 +2,11 @@
 
 ## Current Best Strategy
 
-**V10** (`strategies/v10_validated.py`) — mean 84.5, live scores 86.9 (R21), 86.9+ expected.
+**V10** (`strategies/v10_validated.py`) — realistic backtest mean 82.95 (budget=50), standard 84.5, live scores 86.9 (R21).
 - Class-aware floors, cross-seed pooling (csw=0.25), 1D regime kernel (bw=0.10)
 - 2D regime kernel has zero effect — keep regime_dims=1
-- Markov blend results pending
+- Query value: +5.5 pts (budget=0→50), +3.9 pts from first 10 queries alone
+- Pure prior (budget=0) scores ~77.4 — always use all 50 queries
 
 ## Data Pipeline
 
@@ -34,13 +35,13 @@
 
 ## Round Deployment Workflow
 
-**CRITICAL: Deploy first, analyze second.** Never spend >5 min analyzing if window is closing.
+**CRITICAL: Analyze first, submit once.** Only 5 submissions allowed (1 per seed). Resubmission is untested — treat every submit as final. Always use all 50 queries (+5.5 pts vs pure prior).
 
-1. **Immediate (first 2 min)**: Deploy V10 with default config as safety net
-2. **Analysis (next 5 min)**: Run `RoundStrategizer.analyze(grid)` for map matching and expected scores
-3. **Detection (next 5 min)**: 1 query per seed to check survival rates across all seeds
-4. **Re-deploy (if needed)**: If analysis suggests different config, re-submit
-5. **Never wait for backtests** during a live round
+1. **Analysis (first 5 min)**: Run `/analyze-round` for map matching and expected scores
+2. **Deploy V10 with budget=50** (5-15 min): Single submission, all queries used
+3. **Verify** submission succeeded for all 5 seeds
+4. **Hard deadline**: Always leave 5-min buffer before round close
+5. **Emergency (<5 min left)**: Deploy V10 immediately, skip analysis — even budget=0 scores ~77
 
 ### Pre-round analysis tool
 ```python

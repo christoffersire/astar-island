@@ -3,67 +3,57 @@
 ## Workflow 1: New Round Active
 
 **Trigger:** Round appears on app.ainm.no, status = "active"
-**Time budget:** Rounds last ~160 min. Act fast.
-**Goal:** Submit best possible predictions before window closes.
+**Time budget:** Rounds last ~160 min.
+**Goal:** Submit the best possible prediction using all 50 queries.
 
-### Phase A: Immediate Safety Net (0-2 min)
+### Key Constraints
 
-**Why:** R18 was missed because we spent 25 min analyzing. Always have a submission.
+- **5 submissions total** (1 per seed) — resubmission is untested, treat every submit as final
+- **50 queries** — always use all 50. Queries are worth +5.5 pts on average (measured via realistic backtest). The first 10 queries give +3.9 pts, queries 10→50 add another +1.7 pts. Never leave queries on the table.
+- **No safety-net deploys** — never submit early with intent to overwrite later
+
+### Phase A: Setup + Map Analysis (0-5 min)
 
 1. Verify AINM_TOKEN is set
-2. Fetch round detail and budget
-3. Deploy V10 with default config immediately (no pre-analysis)
-4. This gives us a baseline submission we can improve on
+2. Fetch round detail, budget, time remaining
+3. Run `/analyze-round` — map analysis, historical comparison, regime prediction
+4. Check per-seed map variance (settlement count, port count across all 5 seeds)
+5. Note regime confidence — V10 uses this internally for query allocation
+
+### Phase B: Deploy V10 with Full Budget (5-15 min)
+
+**Why:** V10 internally handles all query allocation — detection queries on seed 0, then observation queries across all seeds. Always use budget=50.
 
 ```
 /deploy-round
 ```
 
-**Skip this phase ONLY if >60 min remaining and you want to analyze first.**
+1. V10 runs the full pipeline: regime estimation → detection → feature lookup + Markov → observation queries → Dirichlet update → class-aware floors
+2. All 50 queries are used (V10 allocates ~4-6 for detection, ~8-9 per seed for observation)
+3. **This is the single submission — make it count**
 
-### Phase B: Map Analysis (2-7 min)
+### Phase C: Verify + Monitor (15+ min)
 
-**Why:** Understanding the map lets us verify V10's config is appropriate and set expectations.
-
-1. Run `/analyze-round` — uses RoundStrategizer
-2. Review: similar historical rounds, expected score range, regime prediction
-3. Check per-seed map variance (settlement count, port count across all 5 seeds)
-4. Identify outlier seeds (e.g., R22 seed 3 had 5 ports while others had 0-2)
-
-### Phase C: Detection Queries (7-12 min)
-
-**Why:** 1 query per seed confirms regime. This costs 5 queries (10% of budget) but eliminates regime uncertainty.
-
-1. Run 1 detection query per seed (settlement-rich viewport)
-2. Compare observed survival rates across seeds
-3. Check if any seed is collapse while others are survival
-4. Update regime confidence
-
-### Phase D: Re-deploy if Needed (12-15 min)
-
-**Why:** If analysis reveals something unexpected (novel map, collapse seed), adjust config.
-
-1. If regime confidence is high and matches V10 default → keep Phase A submission
-2. If novel map → re-deploy with wider bandwidth (0.15) and more detection queries
-3. If collapse detected → V10 handles this automatically, but verify
-4. Re-submit overwrites the safety net submission
-
-### Phase E: Monitor and Farm (15+ min)
-
-**Why:** Use remaining time productively.
-
-1. If replays available (completed rounds only): farm replays for calibration
-2. Check experiment results on GCP
-3. Prepare for next round
+1. Confirm submission succeeded (check API response for all 5 seeds)
+2. Log metadata: regime detected, confidence, queries used
+3. If time remains: check experiment results on GCP, prepare for next round
 
 ### Decision Tree
 
 ```
 Round active?
-  ├─ <10 min remaining → Deploy V10 immediately, no analysis
-  ├─ 10-30 min → Skip safety net, do B→C→D→deploy
-  └─ 30+ min → Full workflow A→B→C→D→E
+  ├─ <5 min remaining → Deploy V10 immediately, skip analysis
+  ├─ 5-30 min → Quick analysis (Phase A steps 1-3) → Deploy
+  └─ 30+ min → Full workflow A → B → C
 ```
+
+### Hard Deadline Rule
+
+**Always leave a 5-min buffer before round close.** If analysis is still running at T-5 min, stop and deploy immediately with whatever information V10 has. A submission with queries is always better than no submission.
+
+### Lesson: R18
+
+R18 was missed because 25 min were spent analyzing with only 30 min remaining. The fix is not "submit blindly early" — it's time-boxing analysis and never cutting into the submission window.
 
 ---
 
@@ -71,6 +61,31 @@ Round active?
 
 **Trigger:** Round status changes to "completed"
 **Goal:** Extract maximum learning from this round.
+
+### Step 0: Triage (immediate — before anything else)
+
+**Why:** The value of post-round work depends on what's coming next. Don't spend an hour farming replays if a new round starts in 30 min.
+
+1. Check when the next round starts (API or competition schedule)
+2. Check our score — was there a scoring anomaly?
+3. Route to the appropriate depth:
+
+```
+Next round in <30 min?
+  → FAST: Steps 1-2 only (fetch score + update GT cache)
+  → Skip replay farming — get ready for the next round
+
+Next round in 30 min - 2 hours?
+  → MEDIUM: Steps 1-3 (add replay farming, skip preprocessing)
+
+Next round in >2 hours or no next round?
+  → FULL: Steps 1-6
+
+Score anomaly (>10 pts below expected)?
+  → INVESTIGATE: Step 1 → Step 6 (log learnings) → diagnose immediately
+  → Compare prediction vs GT per class, check per-seed scores
+  → Don't farm replays until you understand what went wrong
+```
 
 ### Step 1: Fetch Score (immediate)
 
@@ -80,11 +95,11 @@ Round active?
 
 1. Check our score and rank
 2. Compare to expected range from pre-round analysis
-3. Note any surprises
+3. Note any surprises — feed back into triage routing
 
 ### Step 2: Update Ground Truth Cache (immediate)
 
-**Why:** New GT = better training data for all future rounds.
+**Why:** New GT = better training data for all future rounds. This is always worth doing (~30 seconds).
 
 ```bash
 export AINM_TOKEN='...'
@@ -139,6 +154,36 @@ Compare new backtest scores to previous. If V10 regressed on the new round, inve
 
 **Trigger:** No active round, want to improve strategy
 **Goal:** Find and validate improvements to V10.
+
+### Step 0: Assessment — Pick the Highest-Value Track
+
+**Why:** Time between rounds is limited. Spending 2 hours tuning hyperparameters when you're missing replay data for 5 rounds is wasted effort — the tuning results will change once you have the data.
+
+Run this checklist in order. **Do the first thing that triggers:**
+
+```
+1. Did the last round score >10 pts below expected?
+   → Track B: Investigate + fix the weakness. This is the highest-value work
+     because it addresses a known failure mode.
+
+2. Are there completed rounds with <50 replays or missing preprocessed data?
+   → Track C: Fill data gaps first. Tuning and components depend on
+     complete data — doing them on incomplete data gives misleading results.
+
+3. Were new rounds added to GT cache since last hyperparameter sweep?
+   → Track A: Re-tune with the expanded dataset. New data may shift
+     optimal hyperparameters, especially bandwidth and Markov weights.
+
+4. Is there a specific hypothesis for a new component?
+   → Track B: Build and test it. Only pursue concrete ideas, not
+     open-ended exploration.
+
+5. Has it been >5 rounds since last maintenance pass?
+   → Track D: Clean up before technical debt slows you down.
+
+6. None of the above?
+   → Track A: Default to tuning — always has some value with more data.
+```
 
 ### Track A: Hyperparameter Tuning
 
@@ -216,12 +261,14 @@ Compare new backtest scores to previous. If V10 regressed on the new round, inve
 
 ### Step 4: Validation Gate
 
-**Must clear ALL of these:**
-- [ ] Realistic backtest mean > V10 (84.49)
+**Must clear ALL of these (use realistic backtest, not standard):**
+- [ ] Realistic backtest mean > V10 baseline (82.95 as of 2026-03-22)
 - [ ] Worst fold not significantly worse than V10 (>50)
 - [ ] Improvement on both survival AND collapse rounds
-- [ ] No regression on any round > 3 pts
+- [ ] No regression on any round > 5 pts (natural variance is ~3 pts per round)
 - [ ] All tests pass
+
+**Important:** Always compare realistic-to-realistic. Standard backtest scores ~2 pts higher due to noise averaging — don't mix them.
 
 ### Step 5: Deployment
 
@@ -235,12 +282,15 @@ Compare new backtest scores to previous. If V10 regressed on the new round, inve
 ## Workflow 5: Emergency Deployment
 
 **Trigger:** Round window closing (<5 min), no submission yet
-**Goal:** Get ANY submission in before deadline.
+**Goal:** Get a submission in before deadline. Even budget=0 (pure prior) scores ~77 — far better than 0.
 
 1. Skip all analysis
-2. Deploy V10 with default config
-3. Do NOT wait for confirmation — submit immediately
-4. Accept whatever score we get — better than 0
+2. Deploy V10 with full budget=50 (V10 runs queries fast — ~2 min for all 50)
+3. Do NOT wait for confirmation prompts — approve everything immediately
+4. If <2 min remaining and V10 won't finish in time, deploy with reduced budget
+5. Accept whatever score we get — a 77+ submission beats missing the round
+
+**Note:** V10 with 0 queries scores ~77.4. With all 50 queries: ~83.0. Every query helps, but even the prior alone is worth submitting.
 
 ---
 
@@ -294,11 +344,14 @@ Compare new backtest scores to previous. If V10 regressed on the new round, inve
 
 ## Anti-Patterns to Avoid
 
-1. **Analysis paralysis during active rounds** — deploy first, analyze second
-2. **Creating many small VMs** — use one large VM with ProcessPoolExecutor
-3. **Resetting VMs** — kills running experiments, use new VM instead
-4. **Raw JSON replay parsing in sweeps** — use preprocessed .npz data
-5. **Standard backtest for final validation** — use realistic mode
-6. **Deploying untested strategy on high-weight rounds** — backtest first
-7. **Forgetting to update GT cache** — always run cache_ground_truth.py after round closes
-8. **Running experiments without preprocessed data** — preprocess first, sweep second
+1. **Safety-net deploys** — never submit early with intent to overwrite later. Resubmission is untested, 5 submits total (1/seed). Submit once, make it count.
+2. **Skipping queries to save time** — queries are worth +5.5 pts (measured). Always use all 50. Even the first 10 give +3.9 pts.
+3. **Analysis paralysis during active rounds** — time-box analysis, always leave 5-min buffer before round close. R18 was missed this way.
+4. **Creating many small VMs** — use one large VM with ProcessPoolExecutor
+5. **Resetting VMs** — kills running experiments, use new VM instead
+6. **Raw JSON replay parsing in sweeps** — use preprocessed .npz data
+7. **Standard backtest for final validation** — use realistic mode
+8. **Deploying untested strategy on high-weight rounds** — backtest first
+9. **Forgetting to update GT cache** — always run cache_ground_truth.py after round closes
+10. **Running experiments without preprocessed data** — preprocess first, sweep second
+11. **Running backtests locally** — use GCP VMs. 280 tasks in 22s on c2-standard-60 vs 20+ min locally.
