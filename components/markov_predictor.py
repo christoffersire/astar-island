@@ -71,6 +71,7 @@ class MarkovPredictor:
         self.direct_totals = defaultdict(int)
         self.fitted = False
         self.regime_transitions = {}  # regime -> {ctx -> (6,6) matrix}
+        self.round_transitions = {}   # round_id -> {ctx -> (6,6) matrix}
 
     def fit(self, replay_dir="data/replays", max_replays_per_seed=50,
             include_rounds: list[str] | None = None):
