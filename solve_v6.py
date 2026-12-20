@@ -1,18 +1,7 @@
 #!/usr/bin/env python3
 """
-Solver v6 — replay-powered ensemble with local rescaling + settlement data.
-
-Improvements over v5:
-1. Combined GT + replay v2 feature model (fills sparse bins from 2000+ replays)
-2. Markov transition predictor (uncorrelated signal from frame-by-frame dynamics)
-3. Per-context-group rescaling (isolated vs clustered, coastal vs inland)
-4. Settlement data integration (pop/food/defense → survival confidence)
-5. Bayesian observation blending (Dirichlet-Categorical conjugate update)
-6. Targeted viewport selection (model entropy on dynamic cells)
-
-Usage:
-  python solve_v6.py                  # run against active round
-  python solve_v6.py --backtest       # LOO backtest mode
+Solver v6. The live command queries the competition API and submits predictions.
+Use python evaluate_v6.py for an offline held-out evaluation.
 """
 
 import json
@@ -733,7 +722,7 @@ def detect_regime(observations, initial_grid):
 def solve():
     print("=" * 60)
     print("ASTAR ISLAND SOLVER v6")
-    print("  replay ensemble + local rescaling + settlement data")
+    print("  feature lookup + XGBoost + observation updates")
     print("=" * 60)
 
     # Get round info
@@ -816,6 +805,31 @@ def solve():
             print(f"    ({vx},{vy}) {vw}x{vh}: {alive}/{total_s} alive", flush=True)
             time.sleep(0.25)
 
+    from feature_predictor import extract_seeds, load_cache
+    training = [s for s in extract_seeds(load_cache()) if s["round_id"] != round_id]
+    predictions, global_rates = predict_round(
+        round_id, initial_states, all_observations, training
+    )
+    for seed_idx, pred in enumerate(predictions):
+        # Submit
+        result = api_submit(round_id, seed_idx, pred)
+        print(f"  Seed {seed_idx}: submitted → {result['status']}")
+
+    print(f"\n{'=' * 60}")
+    print(f"All {n_seeds} seeds submitted!")
+    print(f"Queries used: {queries_used}/{total_budget}")
+    print(f"Survival: {global_rates['survival_rate']:.3f}")
+    print("=" * 60)
+
+
+def predict_round(round_id, initial_states, all_observations, training_seeds, *,
+                  require_xgb=False):
+    """Fit on other rounds and predict from initial terrain and observed windows."""
+    if not training_seeds or any(s["round_id"] == round_id for s in training_seeds):
+        raise ValueError("Expected training seeds from other rounds only")
+    all_seeds = training_seeds
+    n_seeds = len(initial_states)
+    predictions = []
     # ── Phase 3: Estimate rates + nearest-round matching ───────────
     print(f"\n[4] Estimating rates and finding nearest past rounds...")
 
@@ -838,11 +852,9 @@ def solve():
     print(f"    Global expansion: {global_rates['expansion_rate']:.3f}")
 
     # Find 5 nearest past rounds by observed rates
-    from feature_predictor import load_cache, extract_seeds, build_terrain_baseline
+    from feature_predictor import build_terrain_baseline
     from feature_predictor_v2 import build_feature_lookup_v2
 
-    cache = load_cache()
-    all_seeds = extract_seeds(cache)
     obs_sig = np.array([global_rates["survival_rate"], global_rates["expansion_rate"]])
 
     # Compute signatures for each past round from GT
@@ -969,8 +981,7 @@ def solve():
         # Train on ALL seeds (not just near-5) with regime rates as features
         X_train = []
         Y_train = []
-        train_seeds = [s for s in all_seeds if s["round_id"] != round_id]
-        for s in train_seeds:
+        for s in all_seeds:
             sg = s["initial_grid"]
             sgt = s["ground_truth"]
             sdm = _csd(sg)
@@ -993,14 +1004,16 @@ def solve():
             m.fit(X_train, Y_train[:, c])
             xgb_models.append(m)
         has_xgb = True
-        print(f"    Trained on {len(X_train)} cells from {len(nearest_seeds)} seeds")
+        print(f"    Trained on {len(X_train)} cells from {len(all_seeds)} seeds")
     except Exception as e:
+        if require_xgb:
+            raise
         has_xgb = False
         xgb_models = None
         print(f"    XGBoost not available: {e}")
 
-    # ── Phase 6: PREDICT + SUBMIT ────────────────────────────────────
-    print(f"\n[7] Building predictions and submitting...")
+    # ── Phase 6: PREDICT ────────────────────────────────────
+    print(f"\n[7] Building predictions...")
 
     from scipy.ndimage import gaussian_filter
 
@@ -1064,7 +1077,6 @@ def solve():
             pred = pred_lookup
 
         # Step 6: Spatial smoothing + observation blend (applied ONCE on final pred)
-        from scipy.ndimage import gaussian_filter
         grid_arr = np.array(grid)
         for c in range(NUM_CLASSES):
             smoothed = gaussian_filter(pred[:, :, c], sigma=0.3)
@@ -1077,20 +1089,15 @@ def solve():
         pred = bayesian_blend_observations(pred, all_observations[seed_idx],
                                             grid, prior_strength=20.0)
 
-        # Submit
-        result = api_submit(round_id, seed_idx, pred)
-        print(f"  Seed {seed_idx}: submitted → {result['status']}")
-
-    print(f"\n{'=' * 60}")
-    print(f"All {n_seeds} seeds submitted!")
-    print(f"Queries used: {queries_used}/{total_budget}")
-    print(f"Survival: {global_rates['survival_rate']:.3f}")
-    print("=" * 60)
+        predictions.append(pred)
+    return predictions, global_rates
 
 
 if __name__ == "__main__":
-    import sys
-    if "--backtest" in sys.argv:
-        print("Backtest mode — use backtest_v6.py instead")
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--backtest", action="store_true", help="Show offline command")
+    if parser.parse_args().backtest:
+        print("For offline evaluation run python evaluate_v6.py")
     else:
         solve()

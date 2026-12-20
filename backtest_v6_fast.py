@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """
-Fast LOO backtest — pre-computes per-round accumulators, then LOO is subtraction.
+Legacy lookup/Markov backtest, without the final XGBoost blend.
+Use evaluate_v6.py for the final predictor.
 
 Instead of rebuilding the model from scratch each fold (reading 8000+ replay files),
 pre-compute the v2 feature accumulators and Markov transition matrices PER ROUND,
 then LOO = sum(all) - held_out_round.
 
 Usage:
-  python backtest_v6_fast.py              # full 19-round LOO
+  python backtest_v6_fast.py              # all cached rounds
   python backtest_v6_fast.py --quick 5    # first 5 rounds
 """
 
@@ -259,7 +260,7 @@ def accumulator_to_model(acc):
 def run_backtest(max_rounds=None):
     t0 = time.time()
     print("=" * 60)
-    print("FAST LOO BACKTEST v6")
+    print("LEGACY LOOKUP/MARKOV BACKTEST")
     print("  pre-compute once, LOO by subtraction")
     print("=" * 60)
 
@@ -415,12 +416,12 @@ def run_backtest(max_rounds=None):
     # Summary
     total_time = time.time() - t0
     print(f"\n{'=' * 60}")
-    print("SUMMARY (proper LOO, no data leakage)")
+    print("LEGACY SUMMARY (without XGBoost)")
     print(f"{'=' * 60}")
     print(f"  {'':20s} {'mean':>7s}  {'worst':>7s}  {'best':>7s}  {'std':>6s}")
     print(f"  {'v5_baseline':20s} {np.mean(results_v5):7.2f}  "
           f"{np.min(results_v5):7.2f}  {np.max(results_v5):7.2f}  {np.std(results_v5):6.2f}")
-    print(f"  {'v6_full':20s} {np.mean(results_v6):7.2f}  "
+    print(f"  {'v6_lookup_markov':20s} {np.mean(results_v6):7.2f}  "
           f"{np.min(results_v6):7.2f}  {np.max(results_v6):7.2f}  {np.std(results_v6):6.2f}")
     delta = np.mean(results_v6) - np.mean(results_v5)
     print(f"\n  v5 → v6: {np.mean(results_v5):.2f} → {np.mean(results_v6):.2f} ({delta:+.2f})")
